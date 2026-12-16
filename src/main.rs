@@ -35,7 +35,10 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        // Roomy by default, but never more than 90% of the screen.
+        let screen = cx.primary_display().map(|d| d.bounds().size).unwrap_or(size(px(1600.), px(1000.)));
+        let window_size = size(px(1520.).min(screen.width * 0.9), px(960.).min(screen.height * 0.9));
+        let bounds = Bounds::centered(None, window_size, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(760.), px(480.))),
