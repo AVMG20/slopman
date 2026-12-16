@@ -1,6 +1,5 @@
 [workspace]
 members = [".", "crates/core"]
-exclude = ["vendor/gpui_platform_apple"]
 
 [package]
 name = "slopman"
@@ -24,7 +23,3 @@ panic = "abort"
 
 [profile.dev.package."*"]
 opt-level = 1
-
-# Local copy of GPUI's Apple renderer with 2 swapchain buffers instead of 3 (~10 MB less RAM per window).
-[patch.crates-io]
-gpui_platform_apple = { path = "vendor/gpui_platform_apple" }
