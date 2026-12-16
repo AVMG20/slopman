@@ -1,9 +1,11 @@
 //! Folder settings: name, variables, default headers, auth. OWNER: request agent.
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::*;
 use gpui_component::{
-    ActiveTheme as _,
+    ActiveTheme as _, WindowExt as _,
+    notification::Notification,
     input::{Input, InputEvent, InputState},
     v_flex,
 };
@@ -20,6 +22,8 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 pub enum FolderViewEvent {
     /// Folder name changed (sidebar/tab labels must refresh).
     Changed,
+    /// The user edited the folder (a preview tab becomes permanent).
+    Edited,
 }
 
 pub struct FolderView {
@@ -35,7 +39,7 @@ pub struct FolderView {
     headers: Entity<KvEditor>,
     auth: Entity<AuthEditor>,
     scope: crate::var_input::VarScope,
-    inherited_vars: Vec<(String, String)>,
+    inherited: crate::inherit::Inherited,
     dirty: bool,
     save_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -100,13 +104,39 @@ impl FolderView {
             headers,
             auth,
             scope,
-            inherited_vars: Vec::new(),
+            inherited: Default::default(),
             dirty: false,
             save_task: None,
             _subs: subs,
         };
+        let weak = cx.weak_entity();
+        this.scope.borrow_mut().on_edit = Some(Rc::new(move |name: &str, value: &str, window: &mut Window, cx: &mut App| {
+            weak.update(cx, |this, cx| this.set_var(name, value, window, cx)).ok();
+        }));
         this.refresh_inherited(cx);
         this
+    }
+
+    /// A variable edited from a pill: own (or new) variables change here, inherited ones in the
+    /// folder that defines them.
+    fn set_var(&mut self, name: &str, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut rows = self.variables.read(cx).rows(cx);
+        let own = rows.iter().any(|r| r.enabled && r.key.trim() == name);
+        match self.inherited.var_source(name).filter(|_| !own) {
+            Some(folder) => match crate::inherit::set_folder_var(&state::db(cx), folder, name, value) {
+                Ok(()) => {
+                    self.refresh_inherited(cx);
+                    window.defer(cx, move |window, cx| crate::app::reload_folder_tab(folder, window, cx));
+                }
+                Err(e) => window.push_notification(Notification::error(format!("Could not save variable: {e:#}")), cx),
+            },
+            None => {
+                crate::inherit::set_var(&mut rows, name, value);
+                self.variables.update(cx, |kv, cx| kv.set_rows(&rows, window, cx));
+                self.update_scope(cx);
+                self.schedule_save(cx);
+            }
+        }
     }
 
     #[allow(dead_code)] // public API for the shell
@@ -116,6 +146,7 @@ impl FolderView {
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
+        cx.emit(FolderViewEvent::Edited);
         let timer = cx.background_executor().timer(SAVE_DEBOUNCE);
         self.save_task = Some(cx.spawn(async move |this, cx| {
             timer.await;
@@ -175,27 +206,34 @@ impl FolderView {
     fn refresh_inherited(&mut self, cx: &mut Context<Self>) {
         let db = state::db(cx);
         let inherited = inherited_from(&db, self.snapshot.parent_id);
-        let inherited_vars = inherited.vars();
-        self.variables.update(cx, |kv, cx| kv.set_inherited(inherited.variables, cx));
-        self.headers.update(cx, |kv, cx| kv.set_inherited(inherited.headers, cx));
-        self.auth.update(cx, |a, cx| a.set_inherited_hint(inherited.auth_hint, cx));
-        self.inherited_vars = inherited_vars;
+        self.variables.update(cx, |kv, cx| kv.set_inherited(inherited.variables.clone(), cx));
+        self.headers.update(cx, |kv, cx| kv.set_inherited(inherited.headers.clone(), cx));
+        self.auth.update(cx, |a, cx| a.set_inherited_hint(inherited.auth_hint.clone(), cx));
+        self.inherited = inherited;
         self.update_scope(cx);
     }
 
     /// Variables usable here: inherited ones plus this folder's own (enabled) rows.
     fn update_scope(&mut self, cx: &mut Context<Self>) {
-        let mut vars = self.inherited_vars.clone();
-        vars.extend(
-            self.variables
-                .read(cx)
-                .rows(cx)
-                .into_iter()
-                .filter(|kv| kv.enabled && !kv.key.trim().is_empty())
-                .map(|kv| (kv.key.trim().to_string(), kv.value)),
-        );
-        if *self.scope.borrow() != vars {
-            *self.scope.borrow_mut() = vars;
+        let own: Vec<(String, String)> = self
+            .variables
+            .read(cx)
+            .rows(cx)
+            .into_iter()
+            .filter(|kv| kv.enabled && !kv.key.trim().is_empty())
+            .map(|kv| (kv.key.trim().to_string(), kv.value))
+            .collect();
+        let name = self.name_input.read(cx).value().to_string();
+        {
+            let mut scope = self.scope.borrow_mut();
+            scope.sources = self.inherited.var_sources();
+            scope.sources.extend(own.iter().map(|(k, _)| (k.clone(), name.clone())));
+            scope.home = Some(name);
+        }
+        let mut vars = self.inherited.vars();
+        vars.extend(own);
+        if self.scope.borrow().vars != vars {
+            self.scope.borrow_mut().vars = vars;
             for kv in [&self.variables, &self.headers] {
                 kv.update(cx, |kv, cx| kv.refresh_vars(cx));
             }

@@ -25,7 +25,8 @@ const BASE_PAD: f32 = 10.;
 
 pub enum SidebarEvent {
     /// Open (or activate) the tab for this item. `focus_url` is set for freshly created requests.
-    Open { item: Item, focus_url: bool },
+    /// `preview` opens it in the reusable preview tab (single click while browsing).
+    Open { item: Item, focus_url: bool, preview: bool },
     /// These items no longer exist: close their tabs.
     Removed(Vec<Item>),
     /// Items were renamed or moved: tab views holding a copy must reload.
@@ -245,7 +246,7 @@ impl Sidebar {
                 self.reload(cx);
                 self.reveal(item, cx);
                 self.selected = Some(item);
-                cx.emit(SidebarEvent::Open { item, focus_url: true });
+                cx.emit(SidebarEvent::Open { item, focus_url: true, preview: false });
             }
             Err(err) => notify_error(window, cx, format!("Could not create request: {err:#}")),
         }
@@ -356,7 +357,7 @@ impl Sidebar {
 
     fn open_selected(&mut self, cx: &mut Context<Self>) {
         match self.selected {
-            Some(item @ Item::Request(_)) => cx.emit(SidebarEvent::Open { item, focus_url: false }),
+            Some(item @ Item::Request(_)) => cx.emit(SidebarEvent::Open { item, focus_url: false, preview: true }),
             Some(Item::Folder(id)) => self.toggle_folder(id, cx),
             None => {}
         }
@@ -382,7 +383,7 @@ impl Sidebar {
                 self.reload(cx);
                 let item = Item::Request(copy.id);
                 self.selected = Some(item);
-                cx.emit(SidebarEvent::Open { item, focus_url: false });
+                cx.emit(SidebarEvent::Open { item, focus_url: false, preview: false });
             }
             Err(err) => notify_error(window, cx, format!("Could not duplicate: {err:#}")),
         }
@@ -522,7 +523,7 @@ impl Sidebar {
                 self.reload(cx);
                 self.reveal(item, cx);
                 self.selected = Some(item);
-                cx.emit(SidebarEvent::Open { item, focus_url: false });
+                cx.emit(SidebarEvent::Open { item, focus_url: false, preview: false });
                 let message = format!("Imported “{}” — {} requests", folder.name, spec.request_count());
                 window.push_notification(Notification::success(message), cx);
             }
@@ -555,7 +556,7 @@ impl Sidebar {
                 self.reload(cx);
                 self.reveal(item, cx);
                 self.selected = Some(item);
-                cx.emit(SidebarEvent::Open { item, focus_url: false });
+                cx.emit(SidebarEvent::Open { item, focus_url: false, preview: false });
                 window.push_notification(Notification::success(format!("Imported “{}”", saved.name)), cx);
                 true
             }
@@ -715,11 +716,12 @@ impl Sidebar {
                 Item::Folder(id) => {
                     this.toggle_folder(id, cx);
                     if ev.click_count() >= 2 {
-                        cx.emit(SidebarEvent::Open { item, focus_url: false });
+                        cx.emit(SidebarEvent::Open { item, focus_url: false, preview: false });
                     }
                 }
                 Item::Request(_) => {
-                    cx.emit(SidebarEvent::Open { item, focus_url: false });
+                    let preview = ev.click_count() < 2;
+                    cx.emit(SidebarEvent::Open { item, focus_url: false, preview });
                 }
             }
             let _ = window;
@@ -759,7 +761,7 @@ impl Sidebar {
                 .separator()
                 .item(menu_item("Settings…", Some(Icon::new(IconName::Settings)), &weak, move |this, _, cx| {
                     this.selected = Some(item);
-                    cx.emit(SidebarEvent::Open { item, focus_url: false });
+                    cx.emit(SidebarEvent::Open { item, focus_url: false, preview: false });
                 }))
                 .item(menu_item("Rename", Some(Icon::new(AppIcon::Pencil)), &weak, move |this, w, cx| {
                     this.start_rename(item, w, cx)
@@ -771,7 +773,7 @@ impl Sidebar {
             Item::Request(id) => menu
                 .item(menu_item("Open", Some(Icon::new(IconName::ExternalLink)), &weak, move |this, _, cx| {
                     this.selected = Some(item);
-                    cx.emit(SidebarEvent::Open { item, focus_url: false });
+                    cx.emit(SidebarEvent::Open { item, focus_url: false, preview: false });
                 }))
                 .item(menu_item("Rename", Some(Icon::new(AppIcon::Pencil)), &weak, move |this, w, cx| {
                     this.start_rename(item, w, cx)

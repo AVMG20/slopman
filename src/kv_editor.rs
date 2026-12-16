@@ -30,6 +30,8 @@ pub struct InheritedRow {
     pub value: String,
     /// Where it comes from, e.g. the folder name.
     pub source: String,
+    /// The folder it comes from.
+    pub source_id: slopman_core::Id,
 }
 
 struct Row {

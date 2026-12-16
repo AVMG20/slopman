@@ -1,4 +1,5 @@
 //! Request editor (url bar, params/headers/body/auth tabs) + response pane. OWNER: request agent.
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
@@ -10,6 +11,7 @@ use gpui_component::{
     h_flex,
     input::{Editor, EditorState, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    notification::Notification,
     resizable::{h_resizable, resizable_panel},
     v_flex,
 };
@@ -41,6 +43,8 @@ pub fn init(cx: &mut App) {
 pub enum RequestViewEvent {
     /// Name or method changed (sidebar/tab labels must refresh).
     Changed,
+    /// The user edited or sent the request (a preview tab becomes permanent).
+    Edited,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,6 +187,19 @@ impl RequestView {
             _subs: subs,
         };
         this.tab = this.initial_tab(cx);
+        let weak = cx.weak_entity();
+        this.scope.borrow_mut().on_edit = Some(Rc::new(move |name: &str, value: &str, window: &mut Window, cx: &mut App| {
+            let Some(view) = weak.upgrade() else { return };
+            let target = view.read(cx).inherited.var_source(name).or(view.read(cx).inherited.home.as_ref().map(|h| h.0));
+            let Some(folder) = target else { return };
+            match crate::inherit::set_folder_var(&state::db(cx), folder, name, value) {
+                Ok(()) => {
+                    view.update(cx, |this, cx| this.refresh_inherited(cx));
+                    crate::app::reload_folder_tab(folder, window, cx);
+                }
+                Err(e) => window.push_notification(Notification::error(format!("Could not save variable: {e:#}")), cx),
+            }
+        }));
         this.refresh_inherited(cx);
         this
     }
@@ -196,6 +213,7 @@ impl RequestView {
     /// flight drops the previous one.
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.send_task = None;
+        cx.emit(RequestViewEvent::Edited);
         self.save_now(cx);
         let db = state::db(cx);
         let request = self.current_request(cx);
@@ -284,6 +302,7 @@ impl RequestView {
         if self.method != method {
             self.method = method;
             self.dirty = true;
+            cx.emit(RequestViewEvent::Edited);
             self.save_now(cx);
             cx.notify();
         }
@@ -360,6 +379,7 @@ impl RequestView {
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
+        cx.emit(RequestViewEvent::Edited);
         let timer = cx.background_executor().timer(SAVE_DEBOUNCE);
         self.save_task = Some(cx.spawn(async move |this, cx| {
             timer.await;
@@ -402,8 +422,13 @@ impl RequestView {
         let hint = self.inherited.auth_hint.clone();
         self.auth.update(cx, |a, cx| a.set_inherited_hint(hint, cx));
         let vars = self.inherited.vars();
-        if *self.scope.borrow() != vars {
-            *self.scope.borrow_mut() = vars;
+        {
+            let mut scope = self.scope.borrow_mut();
+            scope.sources = self.inherited.var_sources();
+            scope.home = self.inherited.home.as_ref().map(|h| h.1.clone());
+        }
+        if self.scope.borrow().vars != vars {
+            self.scope.borrow_mut().vars = vars;
             self.url_var.refresh(cx);
             for kv in [&self.params, &self.headers, &self.form] {
                 kv.update(cx, |kv, cx| kv.refresh_vars(cx));

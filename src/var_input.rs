@@ -1,12 +1,17 @@
 //! `{{variable}}` support for single-line inputs:
 //! - every complete `{{name}}` renders as a pill (accent when defined, red when not),
 //! - typing `{{` opens an autocomplete list of the variables in scope,
-//! - hovering a pill shows its value.
+//! - hovering a pill shows its value,
+//! - clicking a pill opens a small editor that changes the value in the folder that defines it
+//!   (or adds it to the nearest folder when it is not defined yet).
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{
     ActiveTheme as _, IndexPath,
-    input::{InlineToken, InlineTokenHoverEvent, Input, InputContent, InputEvent, InputState, InputToken},
+    input::{
+        InlineToken, InlineTokenClickEvent, InlineTokenHoverEvent, Input, InputContent, InputEvent, InputState,
+        InputToken,
+    },
     list::{ListDelegate, ListItem, ListState},
 };
 use std::cell::RefCell;
@@ -15,11 +20,40 @@ use std::rc::Rc;
 
 use crate::theme::palette;
 
-/// Variables visible to an input (name, raw value); later entries win.
-pub type VarScope = Rc<RefCell<Vec<(String, String)>>>;
+/// Saves a value edited from a pill: (name, new value).
+pub type VarEditFn = Rc<dyn Fn(&str, &str, &mut Window, &mut App)>;
+
+/// Variables visible to a view's inputs, shared by all of them.
+#[derive(Default)]
+pub struct Scope {
+    /// (name, raw value); later entries win.
+    pub vars: Vec<(String, String)>,
+    /// (name, folder name) of the folder that defines each variable.
+    pub sources: Vec<(String, String)>,
+    /// Folder that a new variable is added to; None when there is none (top-level request).
+    pub home: Option<String>,
+    /// Saves an edited value; None disables click-to-edit.
+    pub on_edit: Option<VarEditFn>,
+}
+
+impl Scope {
+    fn defines(&self, name: &str) -> bool {
+        self.vars.iter().any(|(k, _)| k == name)
+    }
+
+    fn value(&self, name: &str) -> Option<&str> {
+        self.vars.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    fn source(&self, name: &str) -> Option<&str> {
+        self.sources.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+}
+
+pub type VarScope = Rc<RefCell<Scope>>;
 
 pub fn new_scope() -> VarScope {
-    Rc::new(RefCell::new(Vec::new()))
+    Rc::new(RefCell::new(Scope::default()))
 }
 
 const DYNAMIC: [(&str, &str); 4] = [
@@ -30,7 +64,7 @@ const DYNAMIC: [(&str, &str); 4] = [
 ];
 
 pub fn init(cx: &mut App) {
-    let tip = cx.new(|_| VarTip { tip: None });
+    let tip = cx.new(|_| VarTip { tip: None, edit: None });
     cx.set_global(VarTipGlobal(tip));
 }
 
@@ -117,11 +151,20 @@ impl VarInput {
                     .bg(color.opacity(if ctx.is_selected() { 0.32 } else { 0.14 }))
                     .border_color(color.opacity(0.35))
             })
+            .on_token_click({
+                let scope = scope.clone();
+                move |ev: &InlineTokenClickEvent, window, cx| {
+                    let name = ev.token().label().to_string();
+                    let bounds = ev.bounds();
+                    let tip = cx.global::<VarTipGlobal>().0.clone();
+                    tip.update(cx, |t, cx| t.open_editor(name, bounds, &scope, window, cx));
+                }
+            })
             .on_token_hover(move |ev: &InlineTokenHoverEvent, _, cx| {
                 let name = ev.token().label().to_string();
                 let tip = cx.global::<VarTipGlobal>().0.clone();
                 if ev.is_hovered() {
-                    let info = describe(&name, &scope.borrow());
+                    let info = describe(&name, &scope.borrow().vars);
                     let bounds = ev.bounds();
                     tip.update(cx, |t, cx| {
                         t.tip = Some(Tip { name, info, bounds });
@@ -172,7 +215,7 @@ fn sync_tokens(state: &Entity<InputState>, scope: &VarScope, cx: &mut App) {
         if inside(&range, sel.start) || inside(&range, sel.end) {
             continue;
         }
-        let defined = name.starts_with('$') || vars.iter().any(|(k, _)| *k == name);
+        let defined = name.starts_with('$') || vars.defines(&name);
         let id = format!("{}{name}", if defined { "d:" } else { "u:" });
         let token = InlineToken::new(id, text[range.clone()].to_string()).with_label(name);
         if let Ok(next) = content.clone().with_token(range, token) {
@@ -212,8 +255,123 @@ struct Tip {
     bounds: Bounds<Pixels>,
 }
 
+/// The open click-to-edit card.
+struct Edit {
+    name: String,
+    bounds: Bounds<Pixels>,
+    /// e.g. "Folder Example" or "New variable in folder Example".
+    note: String,
+    original: String,
+    input: Entity<InputState>,
+    on_edit: VarEditFn,
+    _sub: Subscription,
+}
+
 pub struct VarTip {
     tip: Option<Tip>,
+    edit: Option<Edit>,
+}
+
+impl VarTip {
+    fn open_editor(
+        &mut self,
+        name: String,
+        bounds: Bounds<Pixels>,
+        scope: &VarScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if name.starts_with('$') {
+            return;
+        }
+        let scope = scope.borrow();
+        let Some(on_edit) = scope.on_edit.clone() else { return };
+        let (note, original) = match (scope.value(&name), scope.source(&name), &scope.home) {
+            (Some(value), Some(source), _) => (format!("Folder {source}"), value.to_string()),
+            (Some(value), None, _) => (String::new(), value.to_string()),
+            (None, _, Some(home)) => (format!("New variable in folder {home}"), String::new()),
+            (None, _, None) => return,
+        };
+        drop(scope);
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Value").default_value(original.clone()));
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.commit(window, cx);
+            }
+        });
+        self.tip = None;
+        self.edit = Some(Edit { name, bounds, note, original, input, on_edit, _sub: sub });
+        cx.notify();
+    }
+
+    /// Save the edited value (if it changed) and close the card.
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.edit.take() else { return };
+        cx.notify();
+        let value = edit.input.read(cx).value().to_string();
+        if value != edit.original || edit.note.starts_with("New") {
+            let (f, name) = (edit.on_edit.clone(), edit.name.clone());
+            window.defer(cx, move |window, cx| f(&name, &value, window, cx));
+        }
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.edit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn render_edit(&self, edit: &Edit, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let mono = theme.mono_font_family.clone();
+        let card = div()
+            .occlude()
+            .w(px(340.))
+            .px_3()
+            .py_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.commit(window, cx)))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.cancel(cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{{{{{}}}}}", edit.name)),
+                    )
+                    .child(div().truncate().text_size(px(12.)).text_color(theme.muted_foreground).child(edit.note.clone())),
+            )
+            .child(Input::new(&edit.input).font_family(mono).text_size(px(13.)))
+            .child(div().text_size(px(11.5)).text_color(theme.muted_foreground).child("Enter to save · Esc to cancel"));
+        deferred(
+            anchored()
+                .position(point(edit.bounds.left(), edit.bounds.bottom() + px(6.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(card),
+        )
+        .with_priority(10)
+        .into_any_element()
+    }
 }
 
 struct VarTipGlobal(Entity<VarTip>);
@@ -221,6 +379,9 @@ impl Global for VarTipGlobal {}
 
 impl Render for VarTip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(edit) = &self.edit {
+            return self.render_edit(edit, cx);
+        }
         let Some(tip) = &self.tip else { return div().into_any_element() };
         let theme = cx.theme();
         let mono = theme.mono_font_family.clone();
@@ -297,9 +458,10 @@ impl VarCompletion {
         let query = partial.trim().to_lowercase();
         let end = if text[cursor..].starts_with("}}") { cursor + 2 } else { cursor };
 
-        let vars = self.scope.borrow();
+        let scope = self.scope.borrow();
         let mut seen = std::collections::HashSet::new();
-        let mut items: Vec<(String, String)> = vars
+        let mut items: Vec<(String, String)> = scope
+            .vars
             .iter()
             .rev()
             .filter(|(k, _)| !k.is_empty() && seen.insert(k.clone()))
@@ -389,7 +551,7 @@ impl VarCompletion {
         let Some(input) = self.input.upgrade() else { return false };
         self.items.clear();
         self.range = None;
-        let defined = name.starts_with('$') || self.scope.borrow().iter().any(|(k, _)| *k == name);
+        let defined = name.starts_with('$') || self.scope.borrow().defines(&name);
         let id = format!("{}{name}", if defined { "d:" } else { "u:" });
         let token = InlineToken::new(id, format!("{{{{{name}}}}}")).with_label(name);
         input.update(cx, |state, cx| {

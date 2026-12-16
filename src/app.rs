@@ -1,8 +1,8 @@
 //! App shell: title bar, sidebar, tab bar, active view, status bar, quick open. OWNER: shell agent.
 use crate::actions::*;
-use crate::folder_view::FolderView;
+use crate::folder_view::{FolderView, FolderViewEvent};
 use crate::palette::{PaletteEvent, QuickOpenView};
-use crate::request_view::RequestView;
+use crate::request_view::{RequestView, RequestViewEvent};
 use crate::sidebar::{Sidebar, SidebarEvent, method_label};
 use crate::state::{self, Item};
 use crate::theme::palette;
@@ -18,6 +18,7 @@ const SIDEBAR_MAX: f32 = 560.;
 const TAB_BAR_H: Pixels = px(38.);
 
 const KEY_TABS: &str = "open_tabs";
+const KEY_PREVIEW: &str = "preview_tab";
 const KEY_ACTIVE: &str = "active_tab";
 const KEY_SIDEBAR_W: &str = "sidebar_width";
 const KEY_SIDEBAR_VISIBLE: &str = "sidebar_visible";
@@ -25,6 +26,13 @@ const KEY_SIDEBAR_VISIBLE: &str = "sidebar_visible";
 /// The single app view, reachable from global action handlers.
 struct Shell(WeakEntity<SlopApp>);
 impl Global for Shell {}
+
+/// Rebuild the open tab of a folder that was changed outside its view (e.g. a variable edited
+/// from a request's URL).
+pub fn reload_folder_tab(id: slopman_core::Id, window: &mut Window, cx: &mut App) {
+    let Some(shell) = cx.try_global::<Shell>().and_then(|s| s.0.upgrade()) else { return };
+    shell.update(cx, |this, cx| this.reload_items(&[Item::Folder(id)], window, cx));
+}
 
 pub fn init(cx: &mut App) {
     route::<NewRequest>(cx, |this, w, cx| this.sidebar.update(cx, |s, cx| s.new_request(w, cx)));
@@ -97,6 +105,8 @@ impl TabView {
 struct Tab {
     item: Item,
     view: TabView,
+    /// Opened by browsing and not touched yet: shown in italics and replaced by the next preview.
+    preview: bool,
     _subscription: Subscription,
 }
 
@@ -193,9 +203,11 @@ impl SlopApp {
             .filter(|item| tree.contains(*item))
             .collect();
         let active = state::setting(cx, KEY_ACTIVE).and_then(|s| Item::decode(&s));
+        let preview = state::setting(cx, KEY_PREVIEW).and_then(|s| Item::decode(&s));
         for item in items {
             if self.tabs.iter().all(|t| t.item != item) {
-                let tab = self.build_tab(item, window, cx);
+                let mut tab = self.build_tab(item, window, cx);
+                tab.preview = preview == Some(item);
                 self.tabs.push(tab);
             }
         }
@@ -216,41 +228,69 @@ impl SlopApp {
         state::set_setting(cx, KEY_TABS, &tabs);
         let active = self.active.and_then(|ix| self.tabs.get(ix)).map(|t| t.item.encode()).unwrap_or_default();
         state::set_setting(cx, KEY_ACTIVE, &active);
+        let preview = self.tabs.iter().find(|t| t.preview).map(|t| t.item.encode()).unwrap_or_default();
+        state::set_setting(cx, KEY_PREVIEW, &preview);
     }
 
     fn build_tab(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) -> Tab {
         match item {
             Item::Request(id) => {
                 let view = cx.new(|cx| RequestView::new(id, window, cx));
-                let sub = cx.subscribe_in(&view, window, |this, _, _event, _window, cx| {
-                    this.sidebar.update(cx, |s, cx| s.reload(cx));
+                let sub = cx.subscribe_in(&view, window, move |this, _, event, _window, cx| match event {
+                    RequestViewEvent::Changed => this.sidebar.update(cx, |s, cx| s.reload(cx)),
+                    RequestViewEvent::Edited => this.pin_item(item, cx),
                 });
-                Tab { item, view: TabView::Request(view), _subscription: sub }
+                Tab { item, view: TabView::Request(view), preview: false, _subscription: sub }
             }
             Item::Folder(id) => {
                 let view = cx.new(|cx| FolderView::new(id, window, cx));
-                let sub = cx.subscribe_in(&view, window, |this, _, _event, _window, cx| {
-                    this.sidebar.update(cx, |s, cx| s.reload(cx));
+                let sub = cx.subscribe_in(&view, window, move |this, _, event, _window, cx| match event {
+                    FolderViewEvent::Changed => this.sidebar.update(cx, |s, cx| s.reload(cx)),
+                    FolderViewEvent::Edited => this.pin_item(item, cx),
                 });
-                Tab { item, view: TabView::Folder(view), _subscription: sub }
+                Tab { item, view: TabView::Folder(view), preview: false, _subscription: sub }
             }
         }
     }
 
-    /// Opens `item` in a tab (or activates its existing tab).
-    pub fn open_item(&mut self, item: Item, focus_url: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens `item` in a tab (or activates its existing tab). With `preview` the tab replaces the
+    /// current preview tab instead of adding one, until it is edited or double-clicked.
+    pub fn open_item(&mut self, item: Item, focus_url: bool, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
         let ix = match self.tabs.iter().position(|t| t.item == item) {
-            Some(ix) => ix,
-            None => {
-                let tab = self.build_tab(item, window, cx);
-                let ix = self.active.map(|a| a + 1).unwrap_or(self.tabs.len()).min(self.tabs.len());
-                self.tabs.insert(ix, tab);
+            Some(ix) => {
+                if !preview {
+                    self.tabs[ix].preview = false;
+                }
                 ix
+            }
+            None => {
+                let mut tab = self.build_tab(item, window, cx);
+                tab.preview = preview;
+                match self.tabs.iter().position(|t| t.preview) {
+                    Some(ix) if preview => {
+                        self.tabs[ix] = tab;
+                        ix
+                    }
+                    _ => {
+                        let ix = self.active.map(|a| a + 1).unwrap_or(self.tabs.len()).min(self.tabs.len());
+                        self.tabs.insert(ix, tab);
+                        ix
+                    }
+                }
             }
         };
         self.activate(ix, window, cx);
         if let (true, TabView::Request(view)) = (focus_url, &self.tabs[ix].view) {
             view.update(cx, |v, cx| v.focus_url(window, cx));
+        }
+    }
+
+    /// Turns the preview tab showing `item` into a permanent tab.
+    fn pin_item(&mut self, item: Item, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.item == item && t.preview) {
+            tab.preview = false;
+            self.save_tabs(cx);
+            cx.notify();
         }
     }
 
@@ -365,7 +405,9 @@ impl SlopApp {
         for ix in 0..self.tabs.len() {
             let item = self.tabs[ix].item;
             if items.contains(&item) {
+                let preview = self.tabs[ix].preview;
                 self.tabs[ix] = self.build_tab(item, window, cx);
+                self.tabs[ix].preview = preview;
                 any = true;
                 active_rebuilt |= self.active == Some(ix);
             }
@@ -403,7 +445,7 @@ impl SlopApp {
 
     fn on_sidebar_event(&mut self, _: &Entity<Sidebar>, event: &SidebarEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            SidebarEvent::Open { item, focus_url } => self.open_item(*item, *focus_url, window, cx),
+            SidebarEvent::Open { item, focus_url, preview } => self.open_item(*item, *focus_url, *preview, window, cx),
             SidebarEvent::Removed(items) => self.close_items(items, window, cx),
             SidebarEvent::Modified(items) => self.reload_items(items, window, cx),
             SidebarEvent::TreeChanged => {
@@ -449,7 +491,7 @@ impl SlopApp {
                 let item = *item;
                 this.quick_open = None;
                 this.sidebar.update(cx, |s, cx| s.reveal(item, cx));
-                this.open_item(item, false, window, cx);
+                this.open_item(item, false, true, window, cx);
                 cx.notify();
             }
             PaletteEvent::Dismiss => this.dismiss_quick_open(window, cx),
@@ -557,8 +599,18 @@ impl SlopApp {
                 (Item::Request(_), Some(m)) => el.child(method_label(m, cx).w_auto()),
                 _ => el.child(Icon::new(IconName::Folder).size(px(13.)).text_color(rgb(palette::MUTED))),
             })
-            .child(div().max_w(px(180.)).truncate().child(name))
+            .child(div().max_w(px(180.)).truncate().when(tab.preview, |el| el.italic()).child(name))
             .child(close)
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if ev.click_count() == 2
+                    && let Some(tab) = this.tabs.get_mut(ix)
+                    && tab.preview
+                {
+                    tab.preview = false;
+                    this.save_tabs(cx);
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {

@@ -8,9 +8,10 @@ A small, fast HTTP client for macOS, in the spirit of Insomnia and Postman, with
 
 - Requests with method, URL, query params, headers, body (JSON, text, form) and auth (Bearer, Basic, API key)
 - Nested folders with their own variables, default headers and auth; everything inside inherits them
-- `{{variables}}` everywhere, with autocomplete (type `{{`, Tab or Enter to accept), colored pills (red when undefined) and the value on hover. Built-ins: `{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`
+- `{{variables}}` everywhere, with autocomplete (type `{{`, Tab or Enter to accept), colored pills (red when undefined), the value on hover, and click a pill to change its value right there (it is saved in the folder that defines it, or added to the nearest folder). Built-ins: `{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`
 - Responses with status, time, size, highlighted and searchable JSON, raw view and headers; the last response of each request is kept
 - Import from cURL or from OpenAPI 3 / Swagger 2 files (JSON or YAML); copy any request as cURL
+- Preview tabs like in code editors: a single click opens an italic tab that the next click replaces; double-click, edit or send to keep it
 - Tabs (drag to reorder, right-click to close others), quick open (⌘P), drag and drop in the sidebar
 - Autosave, restores your open tabs, idles at 0% CPU and about 70 MB of RAM
 
@@ -53,4 +54,3 @@ Data lives in `~/Library/Application Support/slopman/slopman.db`.
 
 - `crates/core`: data model, SQLite storage, `{{variable}}` resolution, HTTP (ureq), cURL and OpenAPI import
 - `src`: the GPUI app (sidebar, tabs, request and response views)
-- `vendor/gpui_platform_apple`: GPUI's macOS renderer with one swapchain buffer less, to save memory
