@@ -347,6 +347,12 @@ impl Db {
     /// (ignores `request.id`, `request.folder_id` and `request.sort`). Returns the stored request.
     pub fn insert_request(&self, folder_id: Option<Id>, request: &Request) -> Result<Request> {
         let tx = self.conn.unchecked_transaction()?;
+        let new = self.insert_request_inner(folder_id, request)?;
+        tx.commit()?;
+        Ok(new)
+    }
+
+    fn insert_request_inner(&self, folder_id: Option<Id>, request: &Request) -> Result<Request> {
         let mut new = self.create_request(folder_id, &request.name)?;
         new = Request {
             id: new.id,
@@ -355,7 +361,6 @@ impl Db {
             ..request.clone()
         };
         self.update_request(&new)?;
-        tx.commit()?;
         Ok(new)
     }
 
@@ -656,20 +661,22 @@ impl Db {
     /// Creates a folder for an imported OpenAPI spec (with variables + auth), a sub-folder per tag,
     /// and all requests. Returns the new top folder.
     pub fn import_openapi(&self, parent_id: Option<Id>, spec: &crate::openapi::ImportedSpec) -> Result<Folder> {
+        let tx = self.conn.unchecked_transaction()?;
         let mut root = self.create_folder(parent_id, &spec.title)?;
         root.variables = spec.variables.clone();
         root.auth = spec.auth.clone();
         root.expanded = true;
         self.update_folder(&root)?;
         for request in &spec.requests {
-            self.insert_request(Some(root.id), request)?;
+            self.insert_request_inner(Some(root.id), request)?;
         }
         for group in &spec.folders {
             let folder = self.create_folder(Some(root.id), &group.name)?;
             for request in &group.requests {
-                self.insert_request(Some(folder.id), request)?;
+                self.insert_request_inner(Some(folder.id), request)?;
             }
         }
+        tx.commit()?;
         Ok(root)
     }
 }
@@ -1001,5 +1008,34 @@ mod tests {
             ictx.variables.iter().find(|(k, _)| k == "host").unwrap().1,
             "root.example"
         );
+    }
+
+    #[test]
+    fn import_openapi_transactional() {
+        let db = Db::open_in_memory().unwrap();
+        let spec = crate::openapi::ImportedSpec {
+            title: "Petstore".into(),
+            variables: vec![KeyValue::new("base_url", "https://api.example.com")],
+            auth: Auth::Inherit,
+            requests: vec![Request {
+                name: "Health".into(),
+                method: Method::Get,
+                url: "{{base_url}}/health".into(),
+                ..Default::default()
+            }],
+            folders: vec![crate::openapi::ImportedFolder {
+                name: "Pets".into(),
+                requests: vec![Request {
+                    name: "List Pets".into(),
+                    method: Method::Get,
+                    url: "{{base_url}}/pets".into(),
+                    ..Default::default()
+                }],
+            }],
+        };
+        let root = db.import_openapi(None, &spec).unwrap();
+        assert_eq!(root.name, "Petstore");
+        assert_eq!(count(&db, "folders"), 2);
+        assert_eq!(count(&db, "requests"), 2);
     }
 }
