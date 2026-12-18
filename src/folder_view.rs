@@ -154,6 +154,10 @@ impl FolderView {
         }));
     }
 
+    pub fn flush(&mut self, cx: &mut Context<Self>) {
+        self.save_now(cx);
+    }
+
     fn save_now(&mut self, cx: &mut Context<Self>) {
         self.save_task = None;
         if self.write_to_db(cx) {
@@ -166,7 +170,6 @@ impl FolderView {
         if !self.dirty || self.load_error.is_some() {
             return false;
         }
-        self.dirty = false;
         let db = state::db(cx);
         let mut folder = db.get_folder(self.folder_id).unwrap_or_else(|_| self.snapshot.clone());
         let old_name = folder.name.clone();
@@ -175,7 +178,6 @@ impl FolderView {
             if !name.is_empty() {
                 folder.name = name;
             }
-            self.name_dirty = false;
         }
         folder.variables = self.variables.read(cx).rows(cx);
         folder.headers = self.headers.read(cx).rows(cx);
@@ -184,6 +186,8 @@ impl FolderView {
             eprintln!("slopman: failed to save folder {}: {e:#}", self.folder_id);
             return false;
         }
+        self.dirty = false;
+        self.name_dirty = false;
         let changed = folder.name != old_name;
         self.snapshot = folder;
         changed
