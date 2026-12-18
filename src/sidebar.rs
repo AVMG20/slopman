@@ -331,8 +331,8 @@ impl Sidebar {
     }
 
     pub fn duplicate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Item::Request(id)) = self.selected.or(self.active) {
-            self.duplicate(id, window, cx);
+        if let Some(item) = self.selected.or(self.active) {
+            self.duplicate(item, window, cx);
         }
     }
 
@@ -377,13 +377,16 @@ impl Sidebar {
         }
     }
 
-    fn duplicate(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
-        match state::db(cx).duplicate_request(id) {
-            Ok(copy) => {
+    fn duplicate(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        let created = match item {
+            Item::Request(id) => state::db(cx).duplicate_request(id).map(|r| Item::Request(r.id)),
+            Item::Folder(id) => state::db(cx).duplicate_folder(id).map(|f| Item::Folder(f.id)),
+        };
+        match created {
+            Ok(new_item) => {
                 self.reload(cx);
-                let item = Item::Request(copy.id);
-                self.selected = Some(item);
-                cx.emit(SidebarEvent::Open { item, focus_url: false, preview: false });
+                self.selected = Some(new_item);
+                cx.emit(SidebarEvent::Open { item: new_item, focus_url: false, preview: false });
             }
             Err(err) => notify_error(window, cx, format!("Could not duplicate: {err:#}")),
         }
@@ -577,12 +580,13 @@ impl Sidebar {
         }
     }
 
-    /// Drop `dragged` into `folder` (None = root). `before` = request to insert before.
+    /// Drop `dragged` into `folder` (None = root). `before` = sibling item to insert before.
     fn drop_into(&mut self, dragged: Item, folder: Option<Id>, before: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
         if !Self::can_move(&self.tree, dragged, folder) {
             return;
         }
         let db = state::db(cx);
+        let mut parent_changed = true;
         let result = match dragged {
             Item::Request(id) => {
                 if before == Some(id) {
@@ -593,27 +597,35 @@ impl Sidebar {
                 db.move_request(id, folder, index)
             }
             Item::Folder(id) => {
-                if self.tree.folder(id).is_some_and(|f| f.parent_id == folder) {
+                if before == Some(id) {
                     return;
                 }
-                let count = self.tree.child_folders(folder).filter(|f| f.id != id).count();
-                db.move_folder(id, folder, count)
+                let same_parent = self.tree.folder(id).is_some_and(|f| f.parent_id == folder);
+                let siblings: Vec<Id> = self.tree.child_folders(folder).map(|f| f.id).filter(|&f| f != id).collect();
+                let index = before.and_then(|b| siblings.iter().position(|&s| s == b)).unwrap_or(siblings.len());
+                if same_parent && self.tree.child_folders(folder).position(|f| f.id == id) == Some(index) {
+                    return;
+                }
+                parent_changed = !same_parent;
+                db.move_folder(id, folder, index)
             }
         };
         match result {
             Ok(()) => {
-                if let Some(f) = folder {
+                if parent_changed && let Some(f) = folder {
                     db.set_folder_expanded(f, true).ok();
                 }
                 self.reload(cx);
                 // Moved requests change folder (inherited vars); views must reload.
-                let mut moved = vec![dragged];
-                if let Item::Folder(fid) = dragged {
-                    let tree = self.tree.clone();
-                    moved.extend(tree.requests.iter().filter(|r| tree.is_within(r.folder_id, fid)).map(|r| Item::Request(r.id)));
-                    moved.extend(tree.folders.iter().filter(|f| f.id != fid && tree.is_within(Some(f.id), fid)).map(|f| Item::Folder(f.id)));
+                if parent_changed {
+                    let mut moved = vec![dragged];
+                    if let Item::Folder(fid) = dragged {
+                        let tree = self.tree.clone();
+                        moved.extend(tree.requests.iter().filter(|r| tree.is_within(r.folder_id, fid)).map(|r| Item::Request(r.id)));
+                        moved.extend(tree.folders.iter().filter(|f| f.id != fid && tree.is_within(Some(f.id), fid)).map(|f| Item::Folder(f.id)));
+                    }
+                    cx.emit(SidebarEvent::Modified(moved));
                 }
-                cx.emit(SidebarEvent::Modified(moved));
             }
             Err(err) => notify_error(window, cx, format!("Could not move: {err:#}")),
         }
@@ -749,6 +761,30 @@ impl Sidebar {
                 this.drop_into(dragged.item, drop_folder, before, window, cx);
             }));
 
+        if let Item::Folder(target_id) = item {
+            let target_parent = tree.folder(target_id).and_then(|f| f.parent_id);
+            let tree_for_before = tree.clone();
+            el = el.relative().child(
+                div()
+                    .id(("drop-before-folder", target_id as usize))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(6.))
+                    .can_drop(move |any, _, _| {
+                        any.downcast_ref::<DraggedItem>().is_some_and(|d| {
+                            matches!(d.item, Item::Folder(fid) if fid != target_id)
+                                && Self::can_move(&tree_for_before, d.item, target_parent)
+                        })
+                    })
+                    .drag_over::<DraggedItem>(|style, _, _, _| style.border_t_2().border_color(rgb(palette::ACCENT)))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedItem, window, cx| {
+                        this.drop_into(dragged.item, target_parent, Some(target_id), window, cx);
+                    })),
+            );
+        }
+
         // Context menu.
         el.context_menu(move |menu: PopupMenu, _window, _cx| match item {
             Item::Folder(id) => menu
@@ -766,6 +802,9 @@ impl Sidebar {
                 .item(menu_item("Rename", Some(Icon::new(AppIcon::Pencil)), &weak, move |this, w, cx| {
                     this.start_rename(item, w, cx)
                 }).action(Box::new(RenameItem)))
+                .item(menu_item("Duplicate", Some(Icon::new(IconName::Copy)), &weak, move |this, w, cx| {
+                    this.duplicate(item, w, cx)
+                }).action(Box::new(DuplicateItem)))
                 .separator()
                 .item(menu_item("Delete", Some(Icon::new(AppIcon::Trash)), &weak, move |this, w, cx| {
                     this.delete(item, w, cx)
@@ -779,7 +818,7 @@ impl Sidebar {
                     this.start_rename(item, w, cx)
                 }).action(Box::new(RenameItem)))
                 .item(menu_item("Duplicate", Some(Icon::new(IconName::Copy)), &weak, move |this, w, cx| {
-                    this.duplicate(id, w, cx)
+                    this.duplicate(item, w, cx)
                 }).action(Box::new(DuplicateItem)))
                 .item(menu_item("Copy as cURL", Some(Icon::new(AppIcon::Terminal)), &weak, move |this, w, cx| {
                     this.copy_as_curl(id, w, cx)
