@@ -31,6 +31,16 @@ pub fn set_setting(cx: &App, key: &str, value: &str) {
     }
 }
 
+const KEY_INSECURE_TLS: &str = "insecure_tls";
+
+pub fn insecure_tls(cx: &App) -> bool {
+    setting(cx, KEY_INSECURE_TLS).is_some_and(|v| v == "1")
+}
+
+pub fn set_insecure_tls(cx: &App, insecure: bool) {
+    set_setting(cx, KEY_INSECURE_TLS, if insecure { "1" } else { "0" });
+}
+
 /// Something that can be opened in a tab / shown in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Item {

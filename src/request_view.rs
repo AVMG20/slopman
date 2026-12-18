@@ -229,10 +229,14 @@ impl RequestView {
         };
         let url = prepared.url.clone();
         self.response.update(cx, |r, cx| r.set_loading(url.clone(), cx));
+        let options = http::HttpOptions {
+            insecure: state::insecure_tls(cx),
+            ..Default::default()
+        };
         let request_id = self.request_id;
         self.send_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { http::execute(&prepared, &http::HttpOptions::default()) })
+                .background_spawn(async move { http::execute(&prepared, &options) })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.send_task = None;
@@ -526,8 +530,9 @@ impl RequestView {
 
         let more = Button::new("more").ghost().icon(IconName::Ellipsis).dropdown_menu({
             let weak = weak.clone();
-            move |menu, _, _| {
-                let (w1, w2) = (weak.clone(), weak.clone());
+            move |menu, _, cx| {
+                let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
+                let insecure = state::insecure_tls(cx);
                 menu.item(PopupMenuItem::new("Copy as cURL").icon(IconName::Copy).on_click(
                     move |_, window, cx| {
                         w1.update(cx, |this, cx| this.copy_curl(window, cx)).ok();
@@ -536,6 +541,15 @@ impl RequestView {
                 .item(PopupMenuItem::new("Copy URL").on_click(move |_, window, cx| {
                     w2.update(cx, |this, cx| this.copy_url(window, cx)).ok();
                 }))
+                .separator()
+                .item(
+                    PopupMenuItem::new("Allow insecure TLS")
+                        .checked(insecure)
+                        .on_click(move |_, _, cx| {
+                            state::set_insecure_tls(cx, !insecure);
+                            w3.update(cx, |_, cx| cx.notify()).ok();
+                        }),
+                )
             }
         });
 
