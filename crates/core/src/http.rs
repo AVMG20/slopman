@@ -308,13 +308,16 @@ pub fn execute(prepared: &PreparedRequest, options: &HttpOptions) -> Result<Resp
         .user_agent(ureq::config::AutoHeaderValue::None)
         .accept(ureq::config::AutoHeaderValue::None)
         .max_idle_connections(0);
-    if options.insecure {
-        config = config.tls_config(
-            ureq::tls::TlsConfig::builder()
-                .disable_verification(true)
-                .build(),
-        );
-    }
+    let tls = if options.insecure {
+        ureq::tls::TlsConfig::builder()
+            .disable_verification(true)
+            .build()
+    } else {
+        ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build()
+    };
+    config = config.tls_config(tls);
     let agent: ureq::Agent = config.build().into();
 
     let mut builder = http::Request::builder()
