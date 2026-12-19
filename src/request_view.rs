@@ -391,6 +391,10 @@ impl RequestView {
         }));
     }
 
+    pub fn flush(&mut self, cx: &mut Context<Self>) {
+        self.save_now(cx);
+    }
+
     fn save_now(&mut self, cx: &mut Context<Self>) {
         self.save_task = None;
         if self.write_to_db(cx) {
@@ -405,12 +409,12 @@ impl RequestView {
         if !self.dirty || self.load_error.is_some() {
             return false;
         }
-        self.dirty = false;
         let request = self.current_request(cx);
         if let Err(e) = state::db(cx).update_request(&request) {
             eprintln!("slopman: failed to save request {}: {e:#}", self.request_id);
             return false;
         }
+        self.dirty = false;
         let changed = request.method != self.snapshot.method || request.name != self.snapshot.name;
         self.snapshot = request;
         changed
