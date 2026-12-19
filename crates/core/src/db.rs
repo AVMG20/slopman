@@ -318,6 +318,59 @@ impl Db {
         Ok(())
     }
 
+    /// Recursively copies a folder (name + " copy") and its sub-folders/requests right after the
+    /// original. Returns the copied root folder.
+    pub fn duplicate_folder(&self, id: Id) -> Result<Folder> {
+        let tx = self.conn.unchecked_transaction()?;
+        let orig = self.get_folder(id)?;
+        let mut ids = self.folder_ids_in(orig.parent_id)?;
+        let copy_id = self.copy_folder_tree(id, orig.parent_id, Some(&format!("{} copy", orig.name)))?;
+        let pos = ids
+            .iter()
+            .position(|&i| i == id)
+            .map_or(ids.len(), |p| p + 1);
+        ids.insert(pos, copy_id);
+        self.renumber_folders(&ids)?;
+        tx.commit()?;
+        self.get_folder(copy_id)
+    }
+
+    fn copy_folder_tree(
+        &self,
+        src_id: Id,
+        dst_parent: Option<Id>,
+        override_name: Option<&str>,
+    ) -> Result<Id> {
+        let src = self.get_folder(src_id)?;
+        let name = override_name.unwrap_or(&src.name);
+        let mut dst = self.create_folder(dst_parent, name)?;
+        dst = Folder {
+            id: dst.id,
+            parent_id: dst.parent_id,
+            name: dst.name,
+            sort: dst.sort,
+            ..src
+        };
+        self.update_folder(&dst)?;
+
+        for req_id in self.request_ids_in(Some(src_id))? {
+            let orig_req = self.get_request(req_id)?;
+            let mut new_req = self.create_request(Some(dst.id), &orig_req.name)?;
+            new_req = Request {
+                id: new_req.id,
+                folder_id: new_req.folder_id,
+                sort: new_req.sort,
+                ..orig_req
+            };
+            self.update_request(&new_req)?;
+        }
+
+        for child_id in self.folder_ids_in(Some(src_id))? {
+            self.copy_folder_tree(child_id, Some(dst.id), None)?;
+        }
+        Ok(dst.id)
+    }
+
     // ---- requests ----
     pub fn get_request(&self, id: Id) -> Result<Request> {
         self.conn
@@ -476,13 +529,7 @@ impl Db {
             "UPDATE folders SET parent_id = ?2 WHERE id = ?1",
             params![id, parent_id],
         )?;
-        let mut st = self
-            .conn
-            .prepare_cached("UPDATE folders SET sort = ?2 WHERE id = ?1")?;
-        for (i, fid) in ids.iter().enumerate() {
-            st.execute(params![fid, i as i64])?;
-        }
-        drop(st);
+        self.renumber_folders(&ids)?;
         tx.commit()?;
         Ok(())
     }
@@ -529,6 +576,16 @@ impl Db {
         let mut st = self
             .conn
             .prepare_cached("UPDATE requests SET sort = ?2 WHERE id = ?1")?;
+        for (i, id) in ids.iter().enumerate() {
+            st.execute(params![id, i as i64])?;
+        }
+        Ok(())
+    }
+
+    fn renumber_folders(&self, ids: &[Id]) -> Result<()> {
+        let mut st = self
+            .conn
+            .prepare_cached("UPDATE folders SET sort = ?2 WHERE id = ?1")?;
         for (i, id) in ids.iter().enumerate() {
             st.execute(params![id, i as i64])?;
         }
@@ -1008,6 +1065,60 @@ mod tests {
             ictx.variables.iter().find(|(k, _)| k == "host").unwrap().1,
             "root.example"
         );
+    }
+
+    #[test]
+    fn duplicate_folder_recursive() {
+        let db = Db::open_in_memory().unwrap();
+        let mut a = db.create_folder(None, "A").unwrap();
+        a.variables = vec![KeyValue::new("env", "prod")];
+        a.auth = Auth::Bearer { token: "tok".into() };
+        db.update_folder(&a).unwrap();
+
+        let _b = db.create_folder(None, "B").unwrap();
+        let child = db.create_folder(Some(a.id), "Sub").unwrap();
+        let mut r1 = db.create_request(Some(a.id), "RootReq").unwrap();
+        r1.url = "https://example.com".into();
+        db.update_request(&r1).unwrap();
+        let _r2 = db.create_request(Some(child.id), "SubReq").unwrap();
+
+        let copy = db.duplicate_folder(a.id).unwrap();
+        assert_eq!(copy.name, "A copy");
+        assert_eq!(copy.variables, a.variables);
+        assert_eq!(copy.auth, a.auth);
+
+        // Inserted right after A, before B.
+        let top: Vec<String> = db
+            .list_folders()
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.parent_id.is_none())
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(top, vec!["A", "A copy", "B"]);
+
+        // Subfolder and requests copied with distinct ids.
+        let sub_copies: Vec<_> = db
+            .list_folders()
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.parent_id == Some(copy.id))
+            .collect();
+        assert_eq!(sub_copies.len(), 1);
+        assert_eq!(sub_copies[0].name, "Sub");
+
+        let reqs = db.list_requests().unwrap();
+        let copied_root_reqs: Vec<_> = reqs.iter().filter(|r| r.folder_id == Some(copy.id)).collect();
+        assert_eq!(copied_root_reqs.len(), 1);
+        assert_eq!(copied_root_reqs[0].name, "RootReq");
+        assert_ne!(copied_root_reqs[0].id, r1.id);
+
+        let copied_sub_reqs: Vec<_> = reqs
+            .iter()
+            .filter(|r| r.folder_id == Some(sub_copies[0].id))
+            .collect();
+        assert_eq!(copied_sub_reqs.len(), 1);
+        assert_eq!(copied_sub_reqs[0].name, "SubReq");
     }
 
     #[test]
