@@ -279,7 +279,8 @@ impl SlopApp {
                 }
             }
         };
-        self.activate(ix, window, cx);
+        let keep_sidebar_focus = !focus_url && preview && self.sidebar.read(cx).is_focused(window);
+        self.activate_tab(ix, !keep_sidebar_focus, window, cx);
         if let (true, TabView::Request(view)) = (focus_url, &self.tabs[ix].view) {
             view.update(cx, |v, cx| v.focus_url(window, cx));
         }
@@ -295,12 +296,18 @@ impl SlopApp {
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab(ix, true, window, cx);
+    }
+
+    fn activate_tab(&mut self, ix: usize, focus_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
         }
         self.active = Some(ix);
-        let handle = self.tabs[ix].view.focus_handle(cx);
-        handle.focus(window, cx);
+        if focus_tab {
+            let handle = self.tabs[ix].view.focus_handle(cx);
+            handle.focus(window, cx);
+        }
         self.tab_scroll.scroll_to_item(ix);
         self.sync_active(window, cx);
         self.save_tabs(cx);

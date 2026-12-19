@@ -91,6 +91,7 @@ pub struct Sidebar {
     filter_text: String,
     rename: Option<Rename>,
     focus_handle: FocusHandle,
+    tree_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -116,6 +117,7 @@ impl Sidebar {
             filter_text: String::new(),
             rename: None,
             focus_handle: cx.focus_handle(),
+            tree_scroll: ScrollHandle::new(),
             _subscriptions: vec![sub],
         };
         this.reload_tree(cx);
@@ -124,6 +126,10 @@ impl Sidebar {
 
     pub fn tree(&self) -> Rc<Tree> {
         self.tree.clone()
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
     }
 
     /// Re-reads folders and requests from the database.
@@ -352,6 +358,7 @@ impl Sidebar {
             None => 0,
         };
         self.selected = Some(self.rows[next].item);
+        self.tree_scroll.scroll_to_item(next);
         cx.notify();
     }
 
@@ -874,6 +881,7 @@ impl Render for Sidebar {
             .child(
                 v_flex()
                     .id("sidebar-tree")
+                    .track_scroll(&self.tree_scroll)
                     .key_context("Sidebar")
                     .track_focus(&self.focus_handle)
                     .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_selection(-1, cx)))
