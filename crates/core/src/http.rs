@@ -629,6 +629,38 @@ pub fn pretty_json(body: &str) -> Option<String> {
     Some(out)
 }
 
+/// Quotes a `-F name=@path` file path for curl when it contains `;`, `,` or `"` (which curl
+/// would otherwise treat as option / file separators).
+fn form_quote(path: &str) -> String {
+    if path.contains([';', ',', '"']) {
+        format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        path.to_string()
+    }
+}
+
+/// The file path of a curl `-F name=@path;type=..` value (after the `@`): an optionally
+/// double-quoted path, without curl's `;type=` / `;filename=` options.
+fn form_file_path(s: &str) -> String {
+    let Some(quoted) = s.strip_prefix('"') else {
+        return s.split([';', ',']).next().unwrap_or(s).to_string();
+    };
+    let mut out = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            // Inside quotes curl only unescapes `\"` and `\\`.
+            '\\' => match chars.next() {
+                Some(n @ ('"' | '\\')) => out.push(n),
+                n => out.extend(std::iter::once('\\').chain(n)),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -674,7 +706,7 @@ pub fn to_curl(prepared: &PreparedRequest) -> String {
                     ),
                     PartValue::File(path) => format!(
                         "-F {}",
-                        shell_quote(&format!("{}=@{}", part.name, path.display()))
+                        shell_quote(&format!("{}=@{}", part.name, form_quote(&path.display().to_string())))
                     ),
                 });
             }
@@ -842,7 +874,7 @@ pub fn parse_curl(command: &str) -> Result<Request> {
             let (o, v) = w.split_at(2);
             if matches!(
                 o,
-                "-X" | "-H" | "-d" | "-u" | "-A" | "-b" | "-e" | "-o" | "-m" | "-x" | "-F"
+                "-X" | "-H" | "-d" | "-u" | "-A" | "-b" | "-e" | "-o" | "-m" | "-x" | "-F" | "-T"
             ) {
                 (o.to_string(), Some(v.to_string()))
             } else {
@@ -869,10 +901,14 @@ pub fn parse_curl(command: &str) -> Result<Request> {
             }
             "-d" | "--data" | "--data-binary" | "--data-ascii" => {
                 let v = value(&mut it)?;
-                match v.strip_prefix('@') {
-                    Some(path) if !path.is_empty() && path != "-" => body_file = Some(path.to_string()),
-                    _ => data.push(v),
+                if let Some(path) = v.strip_prefix('@')
+                    && !path.is_empty()
+                    && path != "-"
+                {
+                    body_file = Some(path.to_string());
                 }
+                // Kept in `data` too: combined with other data it stays a literal text body.
+                data.push(v);
             }
             "--data-raw" | "--data-urlencode" => {
                 data.push(value(&mut it)?);
@@ -882,7 +918,7 @@ pub fn parse_curl(command: &str) -> Result<Request> {
                 if let Some((k, val)) = v.split_once('=') {
                     // Drop curl's `;type=..` / `;filename=..` options on file parts.
                     let val = match val.strip_prefix('@') {
-                        Some(path) => format!("@{}", path.split(';').next().unwrap_or(path)),
+                        Some(path) => format!("@{}", form_file_path(path)),
                         None => val.to_string(),
                     };
                     multipart.push(KeyValue::new(k, val));
@@ -945,7 +981,7 @@ pub fn parse_curl(command: &str) -> Result<Request> {
     if !multipart.is_empty() {
         body_kind = BodyKind::Multipart;
         form = multipart;
-    } else if let Some(path) = body_file {
+    } else if let Some(path) = body_file.filter(|_| data.len() <= 1) {
         body_kind = BodyKind::File;
         file = path;
     } else if !data.is_empty() {
@@ -1699,6 +1735,35 @@ mod tests {
         // --data-raw never reads files.
         let r = parse_curl("curl --data-raw @x https://h/").unwrap();
         assert_eq!((r.body_kind, r.body.as_str()), (BodyKind::Text, "@x"));
+        // `@file` mixed with other data can't be a file body: no data is dropped.
+        let r = parse_curl("curl -d a=1 -d @extra.txt https://h/").unwrap();
+        assert_eq!((r.body_kind, r.body.as_str()), (BodyKind::Text, "a=1&@extra.txt"));
+        let r = parse_curl("curl -d@body.json -T/tmp/x https://h/").unwrap();
+        assert_eq!((r.body_kind, r.body_file.as_str()), (BodyKind::File, "/tmp/x"));
+        let r = parse_curl("curl -T./up.txt https://h/").unwrap();
+        assert_eq!((r.method, r.body_file.as_str(), r.url.as_str()), (Method::Put, "./up.txt", "https://h/"));
+        // Quoted -F file paths (curl syntax for paths with `;` / `,` / `"`).
+        let r = parse_curl(r#"curl -F 'f=@"/tmp/a;b,c\"d.txt";type=text/plain' -F 'g=@/x.bin,/y.bin' https://h/"#).unwrap();
+        assert_eq!(r.form, vec![KeyValue::new("f", r#"@/tmp/a;b,c"d.txt"#), KeyValue::new("g", "@/x.bin")]);
+    }
+
+    #[test]
+    fn curl_multipart_round_trip() {
+        let req = Request {
+            method: Method::Post,
+            url: "https://h/up".into(),
+            body_kind: BodyKind::Multipart,
+            form: vec![
+                KeyValue::new("plain", "@/tmp/plain.txt"),
+                KeyValue::new("odd", r#"@/tmp/a;b,c"d\e.txt"#),
+                KeyValue::new("text", "it's; a, \"value\""),
+            ],
+            ..Default::default()
+        };
+        let curl = to_curl(&prepare(&req, &ctx(&[])).unwrap());
+        assert!(curl.contains("-F 'plain=@/tmp/plain.txt'"), "{curl}");
+        let back = parse_curl(&curl).unwrap();
+        assert_eq!((back.method, back.body_kind, back.form), (Method::Post, BodyKind::Multipart, req.form));
     }
 
     #[test]

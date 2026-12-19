@@ -375,7 +375,10 @@ impl RequestView {
                     last = range.end;
                 }
                 text.push_str(&body[last..]);
+                // Also try the raw body: a literal `{{` inside a JSON string can make the
+                // replacement swallow real JSON.
                 serde_json::from_str::<serde_json::Value>(&text).is_err()
+                    && serde_json::from_str::<serde_json::Value>(&body).is_err()
             }
         };
         if invalid != self.json_invalid {
