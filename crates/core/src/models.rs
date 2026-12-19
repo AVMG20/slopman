@@ -55,6 +55,11 @@ pub enum BodyKind {
     Text,
     /// application/x-www-form-urlencoded, uses `Request::form`
     Form,
+    /// multipart/form-data, uses `Request::form`; a value starting with `@` is a file path
+    /// (like curl's `-F name=@path`).
+    Multipart,
+    /// Raw body read from the file at `Request::body_file`.
+    File,
 }
 
 /// Auth config. Requests and folders default to `Inherit` (walk up to the parent folder);
@@ -99,6 +104,9 @@ pub struct Request {
     pub body: String,
     pub form: Vec<KeyValue>,
     pub auth: Auth,
+    /// Path of the file sent as the body when `body_kind == BodyKind::File` (may use `{{vars}}`).
+    #[serde(default)]
+    pub body_file: String,
 }
 
 /// Lightweight row for the sidebar tree.

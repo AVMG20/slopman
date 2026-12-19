@@ -63,11 +63,13 @@ const MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     "#,
+    // v2
+    "ALTER TABLE requests ADD COLUMN body_file TEXT NOT NULL DEFAULT '';",
 ];
 
 const FOLDER_COLS: &str = "id, parent_id, name, sort, auth, variables, headers, expanded";
 const REQUEST_COLS: &str =
-    "id, folder_id, name, sort, method, url, params, headers, body_kind, body, form, auth";
+    "id, folder_id, name, sort, method, url, params, headers, body_kind, body, form, auth, body_file";
 
 fn to_json<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "null".into())
@@ -84,6 +86,8 @@ fn body_kind_str(k: &BodyKind) -> &'static str {
         BodyKind::Json => "Json",
         BodyKind::Text => "Text",
         BodyKind::Form => "Form",
+        BodyKind::Multipart => "Multipart",
+        BodyKind::File => "File",
     }
 }
 
@@ -92,6 +96,8 @@ fn parse_body_kind(s: &str) -> BodyKind {
         "Json" => BodyKind::Json,
         "Text" => BodyKind::Text,
         "Form" => BodyKind::Form,
+        "Multipart" => BodyKind::Multipart,
+        "File" => BodyKind::File,
         _ => BodyKind::None,
     }
 }
@@ -123,6 +129,7 @@ fn request_from_row(r: &Row) -> rusqlite::Result<Request> {
         body: r.get(9)?,
         form: from_json(&r.get::<_, String>(10)?),
         auth: from_json(&r.get::<_, String>(11)?),
+        body_file: r.get(12)?,
     })
 }
 
@@ -421,7 +428,8 @@ impl Db {
     pub fn update_request(&self, request: &Request) -> Result<()> {
         let n = self.conn.execute(
             "UPDATE requests SET folder_id = ?2, name = ?3, sort = ?4, method = ?5, url = ?6, params = ?7,
-             headers = ?8, body_kind = ?9, body = ?10, form = ?11, auth = ?12 WHERE id = ?1",
+             headers = ?8, body_kind = ?9, body = ?10, form = ?11, auth = ?12,
+             body_file = ?13 WHERE id = ?1",
             params![
                 request.id,
                 request.folder_id,
@@ -435,6 +443,7 @@ impl Db {
                 request.body,
                 to_json(&request.form),
                 to_json(&request.auth),
+                request.body_file,
             ],
         )?;
         if n == 0 {
@@ -749,6 +758,24 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_from_v1() {
+        let dir = std::env::temp_dir().join(format!("slopman-test-{}", crate::vars::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v1.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute("INSERT INTO requests (name, body_kind) VALUES ('old', 'Form')", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let r = &db.list_requests().unwrap()[0];
+        let r = db.get_request(r.id).unwrap();
+        assert_eq!((r.name.as_str(), r.body_kind, r.body_file.as_str()), ("old", BodyKind::Form, ""));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn migrations_and_seed() {
         let dir = std::env::temp_dir().join(format!("slopman-test-{}", crate::vars::uuid_v4()));
         let path = dir.join("nested").join("test.db");
@@ -831,9 +858,10 @@ mod tests {
             url: "http://x/{{y}}".into(),
             params: vec![KeyValue::new("p", "1")],
             headers: vec![KeyValue::new("H", "2")],
-            body_kind: BodyKind::Form,
+            body_kind: BodyKind::Multipart,
             body: "raw".into(),
             form: vec![KeyValue::new("f", "3")],
+            body_file: "~/upload.bin".into(),
             auth: Auth::Basic {
                 username: "u".into(),
                 password: "p".into(),
@@ -850,6 +878,7 @@ mod tests {
         let copy = db.duplicate_request(r.id).unwrap();
         assert_eq!(copy.name, "Renamed copy");
         assert_eq!(copy.url, full.url);
+        assert_eq!(copy.body_file, full.body_file);
         let order: Vec<_> = db
             .list_requests()
             .unwrap()

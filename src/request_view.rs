@@ -55,8 +55,15 @@ enum ConfigTab {
     Auth,
 }
 
-const BODY_KINDS: [BodyKind; 4] = [BodyKind::None, BodyKind::Json, BodyKind::Text, BodyKind::Form];
-const BODY_KIND_LABELS: [&str; 4] = ["None", "JSON", "Text", "Form"];
+const BODY_KINDS: [BodyKind; 6] = [
+    BodyKind::None,
+    BodyKind::Json,
+    BodyKind::Text,
+    BodyKind::Form,
+    BodyKind::Multipart,
+    BodyKind::File,
+];
+const BODY_KIND_LABELS: [&str; 6] = ["None", "JSON", "Text", "Form", "Multipart", "File"];
 
 pub struct RequestView {
     request_id: Id,
@@ -75,6 +82,13 @@ pub struct RequestView {
     headers: Entity<KvEditor>,
     form: Entity<KvEditor>,
     body_editor: Entity<EditorState>,
+    /// Path of the file body (`BodyKind::File`).
+    file_input: Entity<InputState>,
+    file_var: VarInput,
+    /// Size of the body file, or why it can't be read (None when no path is set).
+    file_status: Option<Result<u64, String>>,
+    /// The JSON body doesn't parse (shown next to the Format button).
+    json_invalid: bool,
     auth: Entity<AuthEditor>,
     response: Entity<ResponseView>,
     tab: ConfigTab,
@@ -131,6 +145,12 @@ impl RequestView {
                 .soft_wrap(!is_json)
                 .default_value(request.body.clone())
         });
+        let file_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("/path/to/file or {{dir}}/file.bin")
+                .default_value(request.body_file.clone())
+        });
+        let file_var = VarInput::attach(&file_input, &scope, window, cx);
         let auth = cx.new(|cx| AuthEditor::new(&request.auth, window, cx).with_vars(&scope, window, cx));
         let response = cx.new(|cx| ResponseView::new(window, cx));
         if let Ok(Some(last)) = db.last_response(request_id) {
@@ -151,6 +171,12 @@ impl RequestView {
             cx.subscribe(&form, |this, _, _: &KvEditorEvent, cx| this.schedule_save(cx)),
             cx.subscribe(&auth, |this, _, _: &AuthEditorEvent, cx| this.schedule_save(cx)),
             cx.subscribe(&body_editor, |this, _, ev: &InputEvent, cx| {
+                if let InputEvent::Change = ev {
+                    this.check_json(cx);
+                    this.schedule_save(cx)
+                }
+            }),
+            cx.subscribe(&file_input, |this, _, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
                     this.schedule_save(cx)
                 }
@@ -176,6 +202,10 @@ impl RequestView {
             headers,
             form,
             body_editor,
+            file_input,
+            file_var,
+            file_status: None,
+            json_invalid: false,
             auth,
             response,
             tab: ConfigTab::Params,
@@ -187,6 +217,7 @@ impl RequestView {
             _subs: subs,
         };
         this.tab = this.initial_tab(cx);
+        this.check_json(cx);
         let weak = cx.weak_entity();
         this.scope.borrow_mut().on_edit = Some(Rc::new(move |name: &str, value: &str, window: &mut Window, cx: &mut App| {
             let Some(view) = weak.upgrade() else { return };
@@ -231,6 +262,7 @@ impl RequestView {
         self.response.update(cx, |r, cx| r.set_loading(url.clone(), cx));
         let options = http::HttpOptions {
             insecure: state::insecure_tls(cx),
+            timeout: state::request_timeout(cx),
             ..Default::default()
         };
         let request_id = self.request_id;
@@ -324,8 +356,78 @@ impl RequestView {
             });
         }
         self.body_kind = kind;
+        self.check_json(cx);
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// Flags a JSON body that doesn't parse. `{{vars}}` count as valid values, so
+    /// `{"id": {{id}}}` and `{"name": "{{name}}"}` are both fine.
+    fn check_json(&mut self, cx: &mut Context<Self>) {
+        let invalid = self.body_kind == BodyKind::Json && {
+            let body = self.body_editor.read(cx).value();
+            body.len() <= SCAN_BODY_LIMIT && !body.trim().is_empty() && {
+                let mut text = String::with_capacity(body.len());
+                let mut last = 0;
+                for (range, _) in var_input::find_vars(&body) {
+                    text.push_str(&body[last..range.start]);
+                    text.push('0');
+                    last = range.end;
+                }
+                text.push_str(&body[last..]);
+                serde_json::from_str::<serde_json::Value>(&text).is_err()
+            }
+        };
+        if invalid != self.json_invalid {
+            self.json_invalid = invalid;
+            cx.notify();
+        }
+    }
+
+    /// Pick the file sent as the body.
+    fn choose_body_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            this.update_in(cx, |this, window, cx| {
+                let path = path.display().to_string();
+                this.file_input.update(cx, |s, cx| s.set_value(path, window, cx));
+                this.file_var.refresh(cx);
+                this.schedule_save(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Pick files and add them as multipart rows (`name = @path`).
+    fn add_multipart_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            if paths.is_empty() {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| {
+                let mut rows = this.form.read(cx).rows(cx);
+                rows.extend(paths.iter().map(|p| KeyValue::new("file", format!("@{}", p.display()))));
+                this.form.update(cx, |kv, cx| kv.set_rows(&rows, window, cx));
+                this.schedule_save(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn format_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -377,6 +479,7 @@ impl RequestView {
         req.body_kind = self.body_kind.clone();
         req.body = self.body_editor.read(cx).value().to_string();
         req.form = self.form.read(cx).rows(cx);
+        req.body_file = self.file_input.read(cx).value().to_string();
         req.auth = self.auth.read(cx).auth(cx);
         req
     }
@@ -438,6 +541,7 @@ impl RequestView {
         if self.scope.borrow().vars != vars {
             self.scope.borrow_mut().vars = vars;
             self.url_var.refresh(cx);
+            self.file_var.refresh(cx);
             for kv in [&self.params, &self.headers, &self.form] {
                 kv.update(cx, |kv, cx| kv.refresh_vars(cx));
             }
@@ -458,7 +562,11 @@ impl RequestView {
         };
         push_rows(self.headers.read(cx).rows(cx));
         match self.body_kind {
-            BodyKind::Form => push_rows(self.form.read(cx).rows(cx)),
+            BodyKind::Form | BodyKind::Multipart => push_rows(self.form.read(cx).rows(cx)),
+            BodyKind::File => {
+                text.push('\n');
+                text.push_str(&self.file_input.read(cx).value());
+            }
             BodyKind::Json | BodyKind::Text => {
                 let body = self.body_editor.read(cx).value();
                 if body.len() <= SCAN_BODY_LIMIT {
@@ -476,11 +584,32 @@ impl RequestView {
             slopman_core::Auth::ApiKey { key, value, .. } => text.push_str(&format!("\n{key}\n{value}")),
             _ => {}
         }
+        self.update_file_status(cx);
         let mut undefined = vars::undefined_variables(&text, &self.inherited.vars());
         let mut seen = std::collections::HashSet::new();
         undefined.retain(|v| seen.insert(v.clone()));
         if undefined != self.undefined_vars {
             self.undefined_vars = undefined;
+            cx.notify();
+        }
+    }
+
+    /// Stat the body file (after variable substitution) so the body tab can show its size.
+    fn update_file_status(&mut self, cx: &mut Context<Self>) {
+        let raw = self.file_input.read(cx).value().to_string();
+        let status = if self.body_kind != BodyKind::File || raw.trim().is_empty() {
+            None
+        } else {
+            let path = http::expand_path(&vars::substitute(&raw, &self.inherited.vars()));
+            Some(match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => Ok(m.len()),
+                Ok(_) => Err("Not a file".to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("File not found".to_string()),
+                Err(e) => Err(format!("Cannot read file: {e}")),
+            })
+        };
+        if status != self.file_status {
+            self.file_status = status;
             cx.notify();
         }
     }
@@ -537,7 +666,8 @@ impl RequestView {
             move |menu, _, cx| {
                 let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
                 let insecure = state::insecure_tls(cx);
-                menu.item(PopupMenuItem::new("Copy as cURL").icon(IconName::Copy).on_click(
+                let timeout = state::request_timeout(cx).as_secs();
+                let menu = menu.item(PopupMenuItem::new("Copy as cURL").icon(IconName::Copy).on_click(
                     move |_, window, cx| {
                         w1.update(cx, |this, cx| this.copy_curl(window, cx)).ok();
                     },
@@ -554,6 +684,15 @@ impl RequestView {
                             w3.update(cx, |_, cx| cx.notify()).ok();
                         }),
                 )
+                .separator()
+                .label("Timeout");
+                state::TIMEOUT_CHOICES.into_iter().fold(menu, |menu, secs| {
+                    let label = if secs < 60 { format!("{secs} seconds") } else { format!("{} minutes", secs / 60) };
+                    let label = if secs == 60 { "1 minute".to_string() } else { label };
+                    menu.item(PopupMenuItem::new(label).checked(secs == timeout).on_click(move |_, _, cx| {
+                        state::set_request_timeout(cx, secs);
+                    }))
+                })
             }
         });
 
@@ -610,6 +749,8 @@ impl RequestView {
             BodyKind::Json => Some("JSON".into()),
             BodyKind::Text => Some("Text".into()),
             BodyKind::Form => Some("Form".into()),
+            BodyKind::Multipart => Some("Multipart".into()),
+            BodyKind::File => Some("File".into()),
         };
         let auth = self.auth.read(cx).badge().map(SharedString::from);
         let tabs = [
@@ -653,6 +794,18 @@ impl RequestView {
                 cx,
             ))
             .child(div().flex_1())
+            .when(self.body_kind == BodyKind::Json && self.json_invalid, |this| {
+                this.child(div().text_size(px(12.)).text_color(cx.theme().danger).child("Invalid JSON"))
+            })
+            .when(self.body_kind == BodyKind::Multipart, |this| {
+                this.child(
+                    Button::new("add-files")
+                        .ghost()
+                        .small()
+                        .label("Add files…")
+                        .on_click(cx.listener(|this, _, window, cx| this.add_multipart_files(window, cx))),
+                )
+            })
             .when(self.body_kind == BodyKind::Json, |this| {
                 this.child(
                     Button::new("format-json")
@@ -672,14 +825,50 @@ impl RequestView {
                 .border_color(cx.theme().border)
                 .child(Editor::new(&self.body_editor).bordered(false).appearance(false).h(relative(1.)))
                 .into_any_element(),
-            BodyKind::Form => div()
+            BodyKind::Form | BodyKind::Multipart => div()
                 .id("form-scroll")
                 .size_full()
                 .overflow_y_scroll()
                 .border_t_1()
                 .border_color(cx.theme().border)
                 .child(self.form.clone())
+                .when(self.body_kind == BodyKind::Multipart, |this| {
+                    this.child(div().px_4().py_3().child(hint(
+                        "Start a value with @ to send a file, e.g. @~/Desktop/photo.png",
+                        cx,
+                    )))
+                })
                 .into_any_element(),
+            BodyKind::File => {
+                let theme = cx.theme();
+                let status = match &self.file_status {
+                    None => hint("The file is sent as the raw body. Content-Type is guessed from the extension.", cx),
+                    Some(Ok(size)) => hint(crate::response_view::format_size(*size), cx),
+                    Some(Err(e)) => div().text_size(px(12.)).text_color(theme.danger).child(e.clone()),
+                };
+                v_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().child(
+                                self.file_var.render(|input| input.small().font_family(mono(cx))),
+                            ))
+                            .child(
+                                Button::new("choose-file")
+                                    .small()
+                                    .label("Choose…")
+                                    .on_click(cx.listener(|this, _, window, cx| this.choose_body_file(window, cx))),
+                            ),
+                    )
+                    .child(status)
+                    .into_any_element()
+            }
         };
         v_flex()
             .size_full()
@@ -954,3 +1143,4 @@ mod tests {
         assert_eq!(merge_params(old, vec![kv("a", "1", true)]), vec![kv("a", "1", true)]);
     }
 }
+

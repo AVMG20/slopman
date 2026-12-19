@@ -41,6 +41,24 @@ pub fn set_insecure_tls(cx: &App, insecure: bool) {
     set_setting(cx, KEY_INSECURE_TLS, if insecure { "1" } else { "0" });
 }
 
+const KEY_TIMEOUT: &str = "request_timeout_secs";
+/// Timeout choices offered in the request menu (seconds).
+pub const TIMEOUT_CHOICES: [u64; 4] = [10, 30, 60, 300];
+const DEFAULT_TIMEOUT_SECS: u64 = 60;
+
+/// Total time allowed for a request (connect + send + receive).
+pub fn request_timeout(cx: &App) -> std::time::Duration {
+    let secs = setting(cx, KEY_TIMEOUT)
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(DEFAULT_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+pub fn set_request_timeout(cx: &App, secs: u64) {
+    set_setting(cx, KEY_TIMEOUT, &secs.to_string());
+}
+
 /// Something that can be opened in a tab / shown in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Item {

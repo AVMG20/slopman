@@ -248,8 +248,9 @@ fn build_request(
         if let Some((_, media)) = pick(&|k| k.contains("json")) {
             request.body_kind = BodyKind::Json;
             request.body = to_pretty(&media_example(doc, media));
-        } else if let Some((_, media)) = pick(&|k| k == "application/x-www-form-urlencoded" || k == "multipart/form-data") {
-            request.body_kind = BodyKind::Form;
+        } else if let Some((ct, media)) = pick(&|k| k == "application/x-www-form-urlencoded" || k == "multipart/form-data") {
+            request.body_kind =
+                if ct == "multipart/form-data" { BodyKind::Multipart } else { BodyKind::Form };
             let example = media_example(doc, media);
             request.form = example
                 .as_object()

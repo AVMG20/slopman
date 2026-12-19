@@ -6,11 +6,12 @@ A small, fast HTTP client for macOS, in the spirit of Insomnia and Postman, with
 
 ## Features
 
-- Requests with method, URL, query params, headers, body (JSON, text, form) and auth (Bearer, Basic, API key)
+- Requests with method, URL, query params, headers, body (JSON with format and validation, text, form, multipart with file uploads, or a raw file) and auth (Bearer, Basic, API key)
+- Cancel a running request, and pick the request timeout (10 seconds to 5 minutes) from the ⋯ menu
 - Nested folders with their own variables, default headers and auth; everything inside inherits them
 - `{{variables}}` everywhere, with autocomplete (type `{{`, Tab or Enter to accept), colored pills (red when undefined), the value on hover, and click a pill to change its value right there (it is saved in the folder that defines it, or added to the nearest folder). Built-ins: `{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`
 - Responses with status, time, size, highlighted and searchable JSON, raw view and headers; the last response of each request is kept
-- Import from cURL or from OpenAPI 3 / Swagger 2 files (JSON or YAML); copy any request as cURL
+- Import from cURL (including `-F`, `--data-binary @file` and `-T`) or from OpenAPI 3 / Swagger 2 files (JSON or YAML); copy any request as cURL
 - Preview tabs like in code editors: a single click opens an italic tab that the next click replaces; double-click, edit or send to keep it
 - Tabs (drag to reorder, right-click to close others), quick open (⌘P), drag and drop in the sidebar
 - Autosave, restores your open tabs, idles at 0% CPU and about 70 MB of RAM

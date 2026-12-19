@@ -4,6 +4,7 @@ use crate::vars::substitute;
 use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
@@ -18,7 +19,129 @@ pub struct PreparedRequest {
     /// Final URL including enabled query params (url-encoded).
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: Option<Vec<u8>>,
+    pub body: Option<PreparedBody>,
+}
+
+/// A request body. Files are only read in `execute` (off the UI thread), so `prepare` and
+/// `to_curl` stay cheap even for large uploads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreparedBody {
+    Bytes(Vec<u8>),
+    /// Raw contents of a file.
+    File(PathBuf),
+    /// multipart/form-data; `boundary` matches the Content-Type header.
+    Multipart { boundary: String, parts: Vec<MultipartPart> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultipartPart {
+    pub name: String,
+    pub value: PartValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartValue {
+    Text(String),
+    File(PathBuf),
+}
+
+impl PreparedBody {
+    /// The inline bytes (None for file and multipart bodies).
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            PreparedBody::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// The bytes to send; reads files from disk.
+    pub fn load(&self) -> Result<Vec<u8>> {
+        match self {
+            PreparedBody::Bytes(b) => Ok(b.clone()),
+            PreparedBody::File(path) => read_file(path),
+            PreparedBody::Multipart { boundary, parts } => {
+                let mut out = Vec::new();
+                for part in parts {
+                    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                    let name = header_quote(&part.name);
+                    match &part.value {
+                        PartValue::Text(text) => {
+                            out.extend_from_slice(
+                                format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+                            );
+                            out.extend_from_slice(text.as_bytes());
+                        }
+                        PartValue::File(path) => {
+                            let filename = path
+                                .file_name()
+                                .map(|f| f.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            out.extend_from_slice(
+                                format!(
+                                    "Content-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+                                    header_quote(&filename),
+                                    mime_for_path(path)
+                                )
+                                .as_bytes(),
+                            );
+                            out.extend_from_slice(&read_file(path)?);
+                        }
+                    }
+                    out.extend_from_slice(b"\r\n");
+                }
+                out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| anyhow!("Could not read file {}: {e}", path.display()))
+}
+
+/// Escapes a value for a quoted multipart header parameter (`"` -> `%22`, no line breaks).
+fn header_quote(s: &str) -> String {
+    s.replace('"', "%22").replace(['\r', '\n'], " ")
+}
+
+/// Expands a leading `~` to the home directory.
+pub fn expand_path(path: &str) -> PathBuf {
+    let path = path.trim();
+    if path == "~" || path.starts_with("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(path[1..].trim_start_matches('/'));
+        }
+    }
+    PathBuf::from(path)
+}
+
+/// Content type guessed from the file extension (`application/octet-stream` if unknown).
+pub fn mime_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "json" => "application/json",
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/yaml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -175,7 +298,7 @@ pub fn prepare(request: &Request, ctx: &ResolvedContext) -> Result<PreparedReque
     let url = append_query(&url, &query);
 
     // Body.
-    let (body, content_type) = match request.body_kind {
+    let (body, content_type): (Option<PreparedBody>, Option<String>) = match request.body_kind {
         BodyKind::None => (None, None),
         BodyKind::Json | BodyKind::Text => {
             let b = sub(&request.body);
@@ -187,7 +310,7 @@ pub fn prepare(request: &Request, ctx: &ResolvedContext) -> Result<PreparedReque
             if b.is_empty() {
                 (None, None)
             } else {
-                (Some(b.into_bytes()), Some(ct))
+                (Some(PreparedBody::Bytes(b.into_bytes())), Some(ct.to_string()))
             }
         }
         BodyKind::Form => {
@@ -204,16 +327,52 @@ pub fn prepare(request: &Request, ctx: &ResolvedContext) -> Result<PreparedReque
                     ser.append_pair(&sub(&f.key), &sub(&f.value));
                 }
                 (
-                    Some(ser.finish().into_bytes()),
-                    Some("application/x-www-form-urlencoded"),
+                    Some(PreparedBody::Bytes(ser.finish().into_bytes())),
+                    Some("application/x-www-form-urlencoded".to_string()),
                 )
             }
         }
+        BodyKind::Multipart => {
+            let parts: Vec<MultipartPart> = request
+                .form
+                .iter()
+                .filter(|f| f.enabled && !f.key.is_empty())
+                .map(|f| {
+                    let value = sub(&f.value);
+                    let value = match value.strip_prefix('@') {
+                        Some(path) if !path.trim().is_empty() => PartValue::File(expand_path(path)),
+                        _ => PartValue::Text(value),
+                    };
+                    MultipartPart { name: sub(&f.key), value }
+                })
+                .collect();
+            if parts.is_empty() {
+                (None, None)
+            } else {
+                let boundary = format!("slopman-{}", crate::vars::uuid_v4().replace('-', ""));
+                let ct = format!("multipart/form-data; boundary={boundary}");
+                (Some(PreparedBody::Multipart { boundary, parts }), Some(ct))
+            }
+        }
+        BodyKind::File => {
+            let path = sub(&request.body_file);
+            if path.trim().is_empty() {
+                bail!("No file selected for the body");
+            }
+            let path = expand_path(&path);
+            let ct = mime_for_path(&path).to_string();
+            (Some(PreparedBody::File(path)), Some(ct))
+        }
     };
-    if let Some(ct) = content_type
-        && !has_header(&headers, "content-type")
-    {
-        headers.push(("Content-Type".into(), ct.into()));
+    if let Some(ct) = content_type {
+        // A user-set Content-Type wins, except for multipart: the boundary must match the body.
+        let multipart = matches!(body, Some(PreparedBody::Multipart { .. }));
+        if multipart {
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+        }
+        if multipart || !has_header(&headers, "content-type") {
+            headers.push(("Content-Type".into(), ct));
+        }
     }
     if !has_header(&headers, "user-agent") {
         headers.push(("User-Agent".into(), USER_AGENT.into()));
@@ -331,8 +490,9 @@ pub fn execute(prepared: &PreparedRequest, options: &HttpOptions) -> Result<Resp
         builder = builder.header(name, value);
     }
 
+    let body = prepared.body.as_ref().map(PreparedBody::load).transpose()?;
     let started = Instant::now();
-    let result = match &prepared.body {
+    let result = match &body {
         Some(body) => builder
             .body(body.as_slice())
             .map_err(|e| anyhow!("Invalid request: {e}"))
@@ -485,18 +645,40 @@ pub fn to_curl(prepared: &PreparedRequest) -> String {
     if prepared.method != implied || prepared.method == Method::Head {
         parts.push(format!("-X {}", prepared.method.as_str()));
     }
+    let multipart = matches!(prepared.body, Some(PreparedBody::Multipart { .. }));
     for (k, v) in &prepared.headers {
         let default = (k.eq_ignore_ascii_case("user-agent") && v == USER_AGENT)
-            || (k.eq_ignore_ascii_case("accept") && v == "*/*");
+            || (k.eq_ignore_ascii_case("accept") && v == "*/*")
+            // curl writes its own multipart Content-Type (with its own boundary).
+            || (multipart && k.eq_ignore_ascii_case("content-type"));
         if !default {
             parts.push(format!("-H {}", shell_quote(&format!("{k}: {v}"))));
         }
     }
-    if let Some(body) = &prepared.body {
-        parts.push(format!(
+    match &prepared.body {
+        None => {}
+        Some(PreparedBody::Bytes(body)) => parts.push(format!(
             "--data-raw {}",
             shell_quote(&String::from_utf8_lossy(body))
-        ));
+        )),
+        Some(PreparedBody::File(path)) => parts.push(format!(
+            "--data-binary {}",
+            shell_quote(&format!("@{}", path.display()))
+        )),
+        Some(PreparedBody::Multipart { parts: form, .. }) => {
+            for part in form {
+                parts.push(match &part.value {
+                    PartValue::Text(text) => format!(
+                        "--form-string {}",
+                        shell_quote(&format!("{}={text}", part.name))
+                    ),
+                    PartValue::File(path) => format!(
+                        "-F {}",
+                        shell_quote(&format!("{}=@{}", part.name, path.display()))
+                    ),
+                });
+            }
+        }
     }
     parts.join(" \\\n  ")
 }
@@ -639,6 +821,9 @@ pub fn parse_curl(command: &str) -> Result<Request> {
     let mut data: Vec<String> = Vec::new();
     let mut auth = Auth::Inherit;
     let mut json_flag = false;
+    // `-F` / `--form-string` rows (multipart), and a file body from `--data-binary @f` / `-T f`.
+    let mut multipart: Vec<KeyValue> = Vec::new();
+    let mut body_file: Option<String> = None;
 
     fn header_kv(h: &str) -> Option<KeyValue> {
         let (k, v) = h.split_once(':')?;
@@ -682,9 +867,36 @@ pub fn parse_curl(command: &str) -> Result<Request> {
                     headers.push(kv);
                 }
             }
-            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii"
-            | "--data-urlencode" => {
+            "-d" | "--data" | "--data-binary" | "--data-ascii" => {
+                let v = value(&mut it)?;
+                match v.strip_prefix('@') {
+                    Some(path) if !path.is_empty() && path != "-" => body_file = Some(path.to_string()),
+                    _ => data.push(v),
+                }
+            }
+            "--data-raw" | "--data-urlencode" => {
                 data.push(value(&mut it)?);
+            }
+            "-F" | "--form" => {
+                let v = value(&mut it)?;
+                if let Some((k, val)) = v.split_once('=') {
+                    // Drop curl's `;type=..` / `;filename=..` options on file parts.
+                    let val = match val.strip_prefix('@') {
+                        Some(path) => format!("@{}", path.split(';').next().unwrap_or(path)),
+                        None => val.to_string(),
+                    };
+                    multipart.push(KeyValue::new(k, val));
+                }
+            }
+            "--form-string" => {
+                let v = value(&mut it)?;
+                if let Some((k, val)) = v.split_once('=') {
+                    multipart.push(KeyValue::new(k, val));
+                }
+            }
+            "-T" | "--upload-file" => {
+                body_file = Some(value(&mut it)?);
+                method = method.or(Some(Method::Put));
             }
             "--json" => {
                 data.push(value(&mut it)?);
@@ -705,8 +917,8 @@ pub fn parse_curl(command: &str) -> Result<Request> {
             "-I" | "--head" => method = method.or(Some(Method::Head)),
             // Options with a value we don't use.
             "-o" | "--output" | "-m" | "--max-time" | "--connect-timeout" | "-x" | "--proxy"
-            | "-F" | "--form" | "--resolve" | "--cacert" | "--cert" | "--key" | "-w"
-            | "--write-out" | "--retry" | "-T" | "--upload-file" | "--max-redirs" | "--proto"
+            | "--resolve" | "--cacert" | "--cert" | "--key" | "-w"
+            | "--write-out" | "--retry" | "--max-redirs" | "--proto"
             | "--interface" => {
                 value(&mut it)?;
             }
@@ -729,7 +941,14 @@ pub fn parse_curl(command: &str) -> Result<Request> {
     let mut body_kind = BodyKind::None;
     let mut body = String::new();
     let mut form = Vec::new();
-    if !data.is_empty() {
+    let mut file = String::new();
+    if !multipart.is_empty() {
+        body_kind = BodyKind::Multipart;
+        form = multipart;
+    } else if let Some(path) = body_file {
+        body_kind = BodyKind::File;
+        file = path;
+    } else if !data.is_empty() {
         let joined = data.join("&");
         let ct = content_type.as_deref().unwrap_or("");
         if json_flag
@@ -763,9 +982,11 @@ pub fn parse_curl(command: &str) -> Result<Request> {
             BodyKind::Json => "application/json",
             BodyKind::Form => "application/x-www-form-urlencoded",
             BodyKind::Text => "text/plain",
-            BodyKind::None => "",
+            BodyKind::None | BodyKind::File => "",
+            // The boundary is generated per request; a pasted one would be stale.
+            BodyKind::Multipart => "multipart/form-data",
         };
-        if v == implied {
+        if v == implied || (body_kind == BodyKind::Multipart && v.starts_with(implied)) {
             headers.remove(i);
         }
     }
@@ -783,7 +1004,7 @@ pub fn parse_curl(command: &str) -> Result<Request> {
         auth = Auth::Bearer { token };
     }
 
-    let method = method.unwrap_or(if data.is_empty() {
+    let method = method.unwrap_or(if body_kind == BodyKind::None {
         Method::Get
     } else {
         Method::Post
@@ -807,6 +1028,7 @@ pub fn parse_curl(command: &str) -> Result<Request> {
         body,
         form,
         auth,
+        body_file: file,
     })
 }
 
@@ -1074,7 +1296,7 @@ mod tests {
         assert_eq!(header(&p, "user-agent"), Some("mine"));
         assert_eq!(header(&p, "x-off"), None);
         assert_eq!(header(&p, "content-type"), Some("application/json"));
-        assert_eq!(p.body.as_deref(), Some(br#"{"v": "1"}"#.as_slice()));
+        assert_eq!(p.body.as_ref().and_then(PreparedBody::as_bytes), Some(br#"{"v": "1"}"#.as_slice()));
 
         let r2 = Request {
             body_kind: BodyKind::Text,
@@ -1103,7 +1325,7 @@ mod tests {
             header(&p3, "content-type"),
             Some("application/x-www-form-urlencoded")
         );
-        assert_eq!(p3.body.as_deref(), Some(b"a+b=1%26x".as_slice()));
+        assert_eq!(p3.body.as_ref().and_then(PreparedBody::as_bytes), Some(b"a+b=1%26x".as_slice()));
 
         let mut r4 = r.clone();
         r4.headers
@@ -1375,5 +1597,131 @@ mod tests {
         let err = execute(&p, &opts).unwrap_err();
         assert_eq!(err.to_string(), "Timed out after 0.3s");
         handle.join().unwrap();
+    }
+
+    fn temp_file(name: &str, contents: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("slopman-test-{}", crate::vars::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn multipart_body() {
+        let file = temp_file("pic.png", b"\x89PNG-bytes");
+        let req = Request {
+            method: Method::Post,
+            url: "https://h/up".into(),
+            body_kind: BodyKind::Multipart,
+            headers: vec![KeyValue::new("Content-Type", "multipart/form-data; boundary=stale")],
+            form: vec![
+                KeyValue::new("title", "{{t}}"),
+                KeyValue::new("file", format!("@{}", file.display())),
+                KeyValue { enabled: false, ..KeyValue::new("off", "x") },
+            ],
+            ..Default::default()
+        };
+        let p = prepare(&req, &ctx(&[("t", "Hello")])).unwrap();
+        let Some(PreparedBody::Multipart { boundary, parts }) = &p.body else { panic!("{:?}", p.body) };
+        assert_eq!(parts.len(), 2);
+        let cts: Vec<_> = p.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).collect();
+        assert_eq!(cts.len(), 1);
+        assert_eq!(cts[0].1, format!("multipart/form-data; boundary={boundary}"));
+
+        let bytes = p.body.as_ref().unwrap().load().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHello\r\n")), "{text}");
+        assert!(text.contains("name=\"file\"; filename=\"pic.png\"\r\nContent-Type: image/png\r\n\r\n\u{FFFD}PNG-bytes\r\n"), "{text}");
+        assert!(text.ends_with(&format!("--{boundary}--\r\n")));
+
+        let curl = to_curl(&p);
+        assert!(curl.contains("--form-string 'title=Hello'"), "{curl}");
+        assert!(curl.contains(&format!("-F 'file=@{}'", file.display())), "{curl}");
+        assert!(!curl.to_ascii_lowercase().contains("content-type"), "{curl}");
+        assert!(!curl.contains("-X"), "{curl}");
+
+        // Missing file: prepare is fine, load reports the path.
+        let missing = Request { form: vec![KeyValue::new("f", "@/nonexistent/x.bin")], ..req.clone() };
+        let p = prepare(&missing, &ctx(&[])).unwrap();
+        let err = p.body.unwrap().load().unwrap_err().to_string();
+        assert!(err.starts_with("Could not read file /nonexistent/x.bin"), "{err}");
+    }
+
+    #[test]
+    fn file_body() {
+        let file = temp_file("data.json", b"{\"a\":1}");
+        let req = Request {
+            method: Method::Put,
+            url: "https://h/".into(),
+            body_kind: BodyKind::File,
+            body_file: "{{dir}}/data.json".into(),
+            ..Default::default()
+        };
+        let dir = file.parent().unwrap().display().to_string();
+        let p = prepare(&req, &ctx(&[("dir", &dir)])).unwrap();
+        assert_eq!(p.body, Some(PreparedBody::File(file.clone())));
+        assert_eq!(header(&p, "content-type"), Some("application/json"));
+        assert_eq!(p.body.as_ref().unwrap().load().unwrap(), b"{\"a\":1}");
+        let curl = to_curl(&p);
+        assert!(curl.contains(&format!("--data-binary '@{}'", file.display())), "{curl}");
+        assert!(curl.contains("-X PUT"), "{curl}");
+
+        let empty = Request { body_file: "  ".into(), ..req };
+        assert_eq!(prepare(&empty, &ctx(&[])).unwrap_err().to_string(), "No file selected for the body");
+
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(expand_path("~/x/y"), home.join("x/y"));
+        }
+        assert_eq!(expand_path("/a/b"), PathBuf::from("/a/b"));
+    }
+
+    #[test]
+    fn curl_parse_files() {
+        let r = parse_curl("curl -F 'name=Bob' -F 'avatar=@/tmp/a.png;type=image/png' --form-string 'raw=@literal' https://h/u").unwrap();
+        assert_eq!(r.method, Method::Post);
+        assert_eq!(r.body_kind, BodyKind::Multipart);
+        assert_eq!(
+            r.form,
+            vec![
+                KeyValue::new("name", "Bob"),
+                KeyValue::new("avatar", "@/tmp/a.png"),
+                KeyValue::new("raw", "@literal"),
+            ]
+        );
+        let r = parse_curl("curl -H 'Content-Type: multipart/form-data; boundary=x' -F a=1 https://h/").unwrap();
+        assert!(r.headers.is_empty(), "{:?}", r.headers);
+
+        let r = parse_curl("curl --data-binary @body.bin https://h/").unwrap();
+        assert_eq!((r.method, r.body_kind.clone(), r.body_file.as_str()), (Method::Post, BodyKind::File, "body.bin"));
+        let r = parse_curl("curl -T ./up.txt https://h/").unwrap();
+        assert_eq!((r.method, r.body_kind, r.body_file.as_str()), (Method::Put, BodyKind::File, "./up.txt"));
+        // --data-raw never reads files.
+        let r = parse_curl("curl --data-raw @x https://h/").unwrap();
+        assert_eq!((r.body_kind, r.body.as_str()), (BodyKind::Text, "@x"));
+    }
+
+    #[test]
+    fn execute_multipart() {
+        let file = temp_file("note.txt", b"file contents");
+        let (base, handle) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let req = Request {
+            method: Method::Post,
+            url: base,
+            body_kind: BodyKind::Multipart,
+            form: vec![KeyValue::new("a", "1"), KeyValue::new("doc", format!("@{}", file.display()))],
+            ..Default::default()
+        };
+        let p = prepare(&req, &ctx(&[])).unwrap();
+        let resp = execute(&p, &HttpOptions::default()).unwrap();
+        let raw = handle.join().unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(raw.to_ascii_lowercase().contains("content-type: multipart/form-data; boundary=slopman-"), "{raw}");
+        assert!(raw.contains("filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nfile contents\r\n"), "{raw}");
+
+        // A missing file fails before connecting.
+        let bad = Request { form: vec![KeyValue::new("doc", "@/nonexistent/f")], ..req };
+        let p = prepare(&bad, &ctx(&[])).unwrap();
+        assert!(execute(&p, &HttpOptions::default()).unwrap_err().to_string().contains("/nonexistent/f"));
     }
 }
