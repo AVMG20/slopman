@@ -102,8 +102,8 @@ impl RequestView {
             Err(e) => (Request { id: request_id, ..Default::default() }, Some(format!("{e:#}"))),
         };
         // Normalize: a query string stored in the url moves into the params.
-        let (base, query) = split_query(&request.url);
-        let base_url = base.to_string();
+        let (_, query) = split_query(&request.url);
+        let base_url = strip_query(&request.url);
         if let Some(q) = query {
             let mut params = parse_query(q);
             params.extend(request.params.drain(..));
@@ -229,10 +229,14 @@ impl RequestView {
         };
         let url = prepared.url.clone();
         self.response.update(cx, |r, cx| r.set_loading(url.clone(), cx));
+        let options = http::HttpOptions {
+            insecure: state::insecure_tls(cx),
+            ..Default::default()
+        };
         let request_id = self.request_id;
         self.send_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { http::execute(&prepared, &http::HttpOptions::default()) })
+                .background_spawn(async move { http::execute(&prepared, &options) })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.send_task = None;
@@ -279,8 +283,8 @@ impl RequestView {
 
     fn on_url_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.url_input.read(cx).value().to_string();
-        let (base, query) = split_query(&text);
-        self.base_url = base.to_string();
+        let (_, query) = split_query(&text);
+        self.base_url = strip_query(&text);
         let parsed = query.map(parse_query).unwrap_or_default();
         let old = self.params.read(cx).rows(cx);
         let merged = merge_params(old, parsed);
@@ -387,6 +391,10 @@ impl RequestView {
         }));
     }
 
+    pub fn flush(&mut self, cx: &mut Context<Self>) {
+        self.save_now(cx);
+    }
+
     fn save_now(&mut self, cx: &mut Context<Self>) {
         self.save_task = None;
         if self.write_to_db(cx) {
@@ -401,12 +409,12 @@ impl RequestView {
         if !self.dirty || self.load_error.is_some() {
             return false;
         }
-        self.dirty = false;
         let request = self.current_request(cx);
         if let Err(e) = state::db(cx).update_request(&request) {
             eprintln!("slopman: failed to save request {}: {e:#}", self.request_id);
             return false;
         }
+        self.dirty = false;
         let changed = request.method != self.snapshot.method || request.name != self.snapshot.name;
         self.snapshot = request;
         changed
@@ -526,8 +534,9 @@ impl RequestView {
 
         let more = Button::new("more").ghost().icon(IconName::Ellipsis).dropdown_menu({
             let weak = weak.clone();
-            move |menu, _, _| {
-                let (w1, w2) = (weak.clone(), weak.clone());
+            move |menu, _, cx| {
+                let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
+                let insecure = state::insecure_tls(cx);
                 menu.item(PopupMenuItem::new("Copy as cURL").icon(IconName::Copy).on_click(
                     move |_, window, cx| {
                         w1.update(cx, |this, cx| this.copy_curl(window, cx)).ok();
@@ -536,6 +545,15 @@ impl RequestView {
                 .item(PopupMenuItem::new("Copy URL").on_click(move |_, window, cx| {
                     w2.update(cx, |this, cx| this.copy_url(window, cx)).ok();
                 }))
+                .separator()
+                .item(
+                    PopupMenuItem::new("Allow insecure TLS")
+                        .checked(insecure)
+                        .on_click(move |_, _, cx| {
+                            state::set_insecure_tls(cx, !insecure);
+                            w3.update(cx, |_, cx| cx.notify()).ok();
+                        }),
+                )
             }
         });
 
@@ -756,12 +774,23 @@ impl Render for RequestView {
 
 // ---- url <-> params helpers ----------------------------------------------------------------
 
-/// Splits "base?query" into ("base", Some("query")).
+/// Splits "base?query#frag" into ("base", Some("query")), ignoring any "#frag".
 pub fn split_query(url: &str) -> (&str, Option<&str>) {
-    match url.split_once('?') {
+    let without_frag = url.split_once('#').map_or(url, |(u, _)| u);
+    match without_frag.split_once('?') {
         Some((base, query)) => (base, Some(query)),
-        None => (url, None),
+        None => (without_frag, None),
     }
+}
+
+/// Removes `?query` from a URL while preserving any `#fragment`.
+pub fn strip_query(url: &str) -> String {
+    let (without_frag, frag) = match url.find('#') {
+        Some(i) => url.split_at(i),
+        None => (url, ""),
+    };
+    let base = without_frag.split_once('?').map_or(without_frag, |(b, _)| b);
+    format!("{base}{frag}")
 }
 
 /// Parses a raw query string into enabled params (percent-escapes are decoded, `+` is kept).
@@ -776,7 +805,8 @@ pub fn parse_query(query: &str) -> Vec<KeyValue> {
         .collect()
 }
 
-/// Builds the url shown in the url bar from the base url and the enabled params.
+/// Builds the url shown in the url bar from the base url and the enabled params,
+/// keeping any `#fragment` at the end.
 pub fn compose_url(base: &str, params: &[KeyValue]) -> String {
     let pairs: Vec<String> = params
         .iter()
@@ -789,8 +819,12 @@ pub fn compose_url(base: &str, params: &[KeyValue]) -> String {
     if pairs.is_empty() {
         return base.to_string();
     }
+    let (base, frag) = match base.find('#') {
+        Some(i) => base.split_at(i),
+        None => (base, ""),
+    };
     let sep = if base.contains('?') { '&' } else { '?' };
-    format!("{base}{sep}{}", pairs.join("&"))
+    format!("{base}{sep}{}{frag}", pairs.join("&"))
 }
 
 /// New params after the url's query changed: disabled rows keep their position, enabled rows
@@ -869,6 +903,10 @@ mod tests {
     fn split_and_parse() {
         assert_eq!(split_query("http://x/a"), ("http://x/a", None));
         assert_eq!(split_query("http://x/a?b=1&c"), ("http://x/a", Some("b=1&c")));
+        assert_eq!(split_query("http://x/a#sec"), ("http://x/a", None));
+        assert_eq!(split_query("http://x/a?b=1#sec"), ("http://x/a", Some("b=1")));
+        assert_eq!(strip_query("http://x/a?b=1#sec"), "http://x/a#sec");
+        assert_eq!(strip_query("http://x/a#sec"), "http://x/a#sec");
         assert_eq!(parse_query("b=1&c&&d=x%20y&e=a=b"), vec![
             kv("b", "1", true),
             kv("c", "", true),
@@ -885,6 +923,8 @@ mod tests {
         assert_eq!(compose_url("{{base}}/users", &params), "{{base}}/users?a=1&flag");
         assert_eq!(compose_url("http://x", &[]), "http://x");
         assert_eq!(compose_url("http://x?z=1", &[kv("a", "b", true)]), "http://x?z=1&a=b");
+        assert_eq!(compose_url("http://x/p#sec", &[kv("a", "1", true)]), "http://x/p?a=1#sec");
+        assert_eq!(compose_url("http://x/p#sec", &[]), "http://x/p#sec");
     }
 
     #[test]

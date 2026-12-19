@@ -100,6 +100,13 @@ impl TabView {
             TabView::Folder(v) => v.clone().into_any_element(),
         }
     }
+
+    fn flush(&self, cx: &mut App) {
+        match self {
+            TabView::Request(v) => v.update(cx, |v, cx| v.flush(cx)),
+            TabView::Folder(v) => v.update(cx, |v, cx| v.flush(cx)),
+        }
+    }
 }
 
 struct Tab {
@@ -176,6 +183,10 @@ impl SlopApp {
             .unwrap_or(SIDEBAR_DEFAULT);
         let sidebar_visible = state::setting(cx, KEY_SIDEBAR_VISIBLE).is_none_or(|v| v != "0");
 
+        let quit_sub = cx.on_app_quit(|this, cx| {
+            this.flush_all(cx);
+            async {}
+        });
         let focus_handle = cx.focus_handle();
         let mut this = Self {
             sidebar,
@@ -186,7 +197,7 @@ impl SlopApp {
             quick_open: None,
             focus_handle,
             tab_scroll: ScrollHandle::new(),
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, quit_sub],
         };
         this.restore_tabs(window, cx);
         this
@@ -279,7 +290,8 @@ impl SlopApp {
                 }
             }
         };
-        self.activate(ix, window, cx);
+        let keep_sidebar_focus = !focus_url && preview && self.sidebar.read(cx).is_focused(window);
+        self.activate_tab(ix, !keep_sidebar_focus, window, cx);
         if let (true, TabView::Request(view)) = (focus_url, &self.tabs[ix].view) {
             view.update(cx, |v, cx| v.focus_url(window, cx));
         }
@@ -294,13 +306,28 @@ impl SlopApp {
         }
     }
 
+    fn flush_all(&self, cx: &mut App) {
+        for tab in &self.tabs {
+            tab.view.flush(cx);
+        }
+    }
+
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab(ix, true, window, cx);
+    }
+
+    fn activate_tab(&mut self, ix: usize, focus_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
         }
+        if let Some(prev) = self.active.and_then(|p| self.tabs.get(p)) {
+            prev.view.flush(cx);
+        }
         self.active = Some(ix);
-        let handle = self.tabs[ix].view.focus_handle(cx);
-        handle.focus(window, cx);
+        if focus_tab {
+            let handle = self.tabs[ix].view.focus_handle(cx);
+            handle.focus(window, cx);
+        }
         self.tab_scroll.scroll_to_item(ix);
         self.sync_active(window, cx);
         self.save_tabs(cx);
@@ -406,6 +433,7 @@ impl SlopApp {
             let item = self.tabs[ix].item;
             if items.contains(&item) {
                 let preview = self.tabs[ix].preview;
+                self.tabs[ix].view.flush(cx);
                 self.tabs[ix] = self.build_tab(item, window, cx);
                 self.tabs[ix].preview = preview;
                 any = true;
