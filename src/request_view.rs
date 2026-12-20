@@ -837,7 +837,7 @@ impl RequestView {
                 .child(self.form.clone())
                 .when(self.body_kind == BodyKind::Multipart, |this| {
                     this.child(div().px_4().py_3().child(hint(
-                        "Start a value with @ to send a file, e.g. @~/Desktop/photo.png",
+                        "Start a value with @ to send a file (e.g. @~/Desktop/photo.png); use \\@ for a literal @",
                         cx,
                     )))
                 })
