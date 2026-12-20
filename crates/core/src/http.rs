@@ -100,6 +100,130 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| anyhow!("Could not read file {}: {e}", path.display()))
 }
 
+fn open_file(path: &Path) -> Result<(std::fs::File, Option<u64>)> {
+    let file =
+        std::fs::File::open(path).map_err(|e| anyhow!("Could not read file {}: {e}", path.display()))?;
+    let len = file
+        .metadata()
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len());
+    Ok((file, len))
+}
+
+enum StreamChunk {
+    Bytes(std::io::Cursor<Vec<u8>>),
+    File(std::io::Take<std::fs::File>),
+    FileUnbounded(std::fs::File),
+}
+
+impl Read for StreamChunk {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            StreamChunk::Bytes(c) => c.read(buf),
+            StreamChunk::File(f) => f.read(buf),
+            StreamChunk::FileUnbounded(f) => f.read(buf),
+        }
+    }
+}
+
+/// Streams a multipart/form-data body without loading attached files into RAM.
+struct MultipartReader {
+    chunks: std::collections::VecDeque<StreamChunk>,
+}
+
+impl Read for MultipartReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while let Some(front) = self.chunks.front_mut() {
+            let n = front.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            self.chunks.pop_front();
+        }
+        Ok(0)
+    }
+}
+
+impl PreparedBody {
+    /// Opens a streaming reader for `execute` so large file/multipart uploads stay O(1) in RAM.
+    /// Returns `(SendBody, Option<content_length>)`.
+    fn open_stream(&self) -> Result<(ureq::SendBody<'static>, Option<u64>)> {
+        match self {
+            PreparedBody::Bytes(b) => Ok((
+                ureq::SendBody::from_owned_reader(std::io::Cursor::new(b.clone())),
+                Some(b.len() as u64),
+            )),
+            PreparedBody::File(path) => {
+                let (file, len) = open_file(path)?;
+                let body = match len {
+                    Some(n) => ureq::SendBody::from_owned_reader(file.take(n)),
+                    None => ureq::SendBody::from_owned_reader(file),
+                };
+                Ok((body, len))
+            }
+            PreparedBody::Multipart { boundary, parts } => {
+                let mut chunks = std::collections::VecDeque::new();
+                let mut total: Option<u64> = Some(0);
+                let mut pending = Vec::new();
+                for part in parts {
+                    pending.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                    let name = header_quote(&part.name);
+                    match &part.value {
+                        PartValue::Text(text) => {
+                            pending.extend_from_slice(
+                                format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n")
+                                    .as_bytes(),
+                            );
+                            pending.extend_from_slice(text.as_bytes());
+                        }
+                        PartValue::File(path) => {
+                            let filename = path
+                                .file_name()
+                                .map(|f| f.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            pending.extend_from_slice(
+                                format!(
+                                    "Content-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+                                    header_quote(&filename),
+                                    mime_for_path(path)
+                                )
+                                .as_bytes(),
+                            );
+                            let (file, len) = open_file(path)?;
+                            if !pending.is_empty() {
+                                let bytes = std::mem::take(&mut pending);
+                                total = total.and_then(|t| t.checked_add(bytes.len() as u64));
+                                chunks.push_back(StreamChunk::Bytes(std::io::Cursor::new(bytes)));
+                            }
+                            match len {
+                                Some(n) => {
+                                    total = total.and_then(|t| t.checked_add(n));
+                                    chunks.push_back(StreamChunk::File(file.take(n)));
+                                }
+                                None => {
+                                    total = None;
+                                    chunks.push_back(StreamChunk::FileUnbounded(file));
+                                }
+                            }
+                        }
+                    }
+                    pending.extend_from_slice(b"\r\n");
+                }
+                pending.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+                if !pending.is_empty() {
+                    total = total.and_then(|t| t.checked_add(pending.len() as u64));
+                    chunks.push_back(StreamChunk::Bytes(std::io::Cursor::new(pending)));
+                }
+                Ok((
+                    ureq::SendBody::from_owned_reader(MultipartReader { chunks }),
+                    total,
+                ))
+            }
+        }
+    }
+}
+
 /// Escapes a value for a quoted multipart header parameter (`"` -> `%22`, no line breaks).
 fn header_quote(s: &str) -> String {
     s.replace('"', "%22").replace(['\r', '\n'], " ")
@@ -490,11 +614,16 @@ pub fn execute(prepared: &PreparedRequest, options: &HttpOptions) -> Result<Resp
         builder = builder.header(name, value);
     }
 
-    let body = prepared.body.as_ref().map(PreparedBody::load).transpose()?;
+    let stream = prepared.body.as_ref().map(PreparedBody::open_stream).transpose()?;
+    if let Some((_, Some(len))) = &stream
+        && !has_header(&prepared.headers, "content-length")
+    {
+        builder = builder.header(http::header::CONTENT_LENGTH, len.to_string());
+    }
     let started = Instant::now();
-    let result = match &body {
-        Some(body) => builder
-            .body(body.as_slice())
+    let result = match stream {
+        Some((body, _)) => builder
+            .body(body)
             .map_err(|e| anyhow!("Invalid request: {e}"))
             .and_then(|r| {
                 agent
@@ -526,20 +655,25 @@ pub fn execute(prepared: &PreparedRequest, options: &HttpOptions) -> Result<Resp
         })
         .collect();
 
-    // Read up to the limit, then count (and discard) whatever remains.
+    // Read at most MAX_BODY_BYTES + 1 so we detect truncation immediately without draining
+    // arbitrarily large downloads or infinite streams (e.g. SSE).
     let mut reader = response.body_mut().as_reader();
     let mut buf = Vec::new();
     (&mut reader)
-        .take(MAX_BODY_BYTES as u64)
+        .take((MAX_BODY_BYTES + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| anyhow!(io_message(&e, url, options)))?;
-    let mut size = buf.len() as u64;
-    let mut truncated = false;
-    if buf.len() == MAX_BODY_BYTES {
-        let rest = std::io::copy(&mut reader, &mut std::io::sink()).unwrap_or(0);
-        truncated = rest > 0;
-        size += rest;
+    let truncated = buf.len() > MAX_BODY_BYTES;
+    if truncated {
+        buf.truncate(MAX_BODY_BYTES);
     }
+    let size = response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&cl| truncated && cl > buf.len() as u64)
+        .unwrap_or(buf.len() as u64);
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let body = match String::from_utf8(buf) {
