@@ -1114,13 +1114,21 @@ fn decode_component(s: &str) -> String {
 }
 
 /// Percent-encodes characters that `url::Url` leaves raw but `http::Uri` rejects.
+/// Encodes `[` and `]` in the path/query/fragment while preserving IPv6 host literals in the
+/// authority (e.g. `http://[::1]:8080/?filter[name]=foo`).
 fn sanitize_uri(url: &str) -> String {
+    let scheme_end = url.find("://").map_or(0, |i| i + 3);
+    let auth_end = url[scheme_end..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| scheme_end + i);
     let mut out = String::with_capacity(url.len());
-    for c in url.chars() {
-        if matches!(
+    for (idx, c) in url.char_indices() {
+        let in_authority = idx < auth_end;
+        let encode = matches!(
             c,
             '{' | '}' | '|' | '^' | '`' | '\\' | '"' | '<' | '>' | ' '
-        ) {
+        ) || (!in_authority && matches!(c, '[' | ']'));
+        if encode {
             out.push_str(&format!("%{:02X}", c as u32));
         } else {
             out.push(c);
@@ -1788,5 +1796,30 @@ mod tests {
         let bad = Request { form: vec![KeyValue::new("doc", "@/nonexistent/f")], ..req };
         let p = prepare(&bad, &ctx(&[])).unwrap();
         assert!(execute(&p, &HttpOptions::default()).unwrap_err().to_string().contains("/nonexistent/f"));
+    }
+
+    #[test]
+    fn sanitize_uri_encodes_brackets_outside_authority() {
+        assert_eq!(
+            sanitize_uri("https://api.example.com/items?filter[name]=foo&sort[0]=asc"),
+            "https://api.example.com/items?filter%5Bname%5D=foo&sort%5B0%5D=asc"
+        );
+        assert_eq!(
+            sanitize_uri("http://[::1]:8080/v1/items[0]?filter[id]=1"),
+            "http://[::1]:8080/v1/items%5B0%5D?filter%5Bid%5D=1"
+        );
+    }
+
+    #[test]
+    fn execute_bracketed_query_params() {
+        let (base, handle) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let p = PreparedRequest {
+            url: format!("{base}/items?filter[name]=foo"),
+            ..Default::default()
+        };
+        let resp = execute(&p, &HttpOptions::default()).unwrap();
+        let raw = handle.join().unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(raw.starts_with("GET /items?filter%5Bname%5D=foo HTTP/1.1\r\n"), "{raw}");
     }
 }
