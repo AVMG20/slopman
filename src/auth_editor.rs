@@ -179,8 +179,10 @@ pub fn describe_auth(auth: &Auth) -> String {
         Auth::Bearer { token } => {
             if token.is_empty() {
                 "Bearer (empty token)".into()
-            } else {
+            } else if token.contains("{{") {
                 format!("Bearer {}", shorten(token, 40))
+            } else {
+                "Bearer ••••••••".into()
             }
         }
         Auth::Basic { username, .. } => format!("Basic {}", shorten(username, 40)),

@@ -2,7 +2,7 @@
 use crate::actions::*;
 use crate::folder_view::{FolderView, FolderViewEvent};
 use crate::palette::{PaletteEvent, QuickOpenView};
-use crate::request_view::{RequestView, RequestViewEvent};
+use crate::request_view::{RequestView, RequestViewEvent, SendRequest};
 use crate::sidebar::{Sidebar, SidebarEvent, method_label};
 use crate::state::{self, Item};
 use crate::theme::palette;
@@ -44,13 +44,22 @@ pub fn init(cx: &mut App) {
             this.close_tab(ix, w, cx);
         }
     });
-    route::<RenameItem>(cx, |this, w, cx| this.sidebar.update(cx, |s, cx| s.rename_selected(w, cx)));
+    route::<RenameItem>(cx, |this, w, cx| {
+        if this.sidebar_visible {
+            this.sidebar.update(cx, |s, cx| s.rename_selected(w, cx));
+        }
+    });
     route::<DuplicateItem>(cx, |this, w, cx| this.sidebar.update(cx, |s, cx| s.duplicate_selected(w, cx)));
     route::<DeleteItem>(cx, |this, w, cx| this.sidebar.update(cx, |s, cx| s.delete_selected(w, cx)));
+    route::<SendRequest>(cx, |this, w, cx| {
+        if let Some(TabView::Request(v)) = this.active.and_then(|ix| this.tabs.get(ix)).map(|t| &t.view) {
+            v.update(cx, |req, cx| req.send(w, cx));
+        }
+    });
     route::<ToggleSidebar>(cx, |this, _, cx| this.toggle_sidebar(cx));
     route::<NextTab>(cx, |this, w, cx| this.cycle_tab(1, w, cx));
     route::<PrevTab>(cx, |this, w, cx| this.cycle_tab(-1, w, cx));
-    route::<QuickOpen>(cx, |this, w, cx| this.toggle_quick_open(w, cx));
+    route_with_quick_open::<QuickOpen>(cx, |this, w, cx| this.toggle_quick_open(w, cx));
     route::<SelectTab1>(cx, |this, w, cx| this.select_tab(0, w, cx));
     route::<SelectTab2>(cx, |this, w, cx| this.select_tab(1, w, cx));
     route::<SelectTab3>(cx, |this, w, cx| this.select_tab(2, w, cx));
@@ -64,7 +73,20 @@ pub fn init(cx: &mut App) {
 
 /// Registers a global handler for `A` that runs `f` on the app view. Global handlers fire
 /// regardless of which element has focus (or none); the work is deferred until the window is free.
+/// Suppressed while a dialog or the Quick Open overlay is open.
 fn route<A: Action>(cx: &mut App, f: fn(&mut SlopApp, &mut Window, &mut Context<SlopApp>)) {
+    route_inner::<A>(cx, false, f);
+}
+
+fn route_with_quick_open<A: Action>(cx: &mut App, f: fn(&mut SlopApp, &mut Window, &mut Context<SlopApp>)) {
+    route_inner::<A>(cx, true, f);
+}
+
+fn route_inner<A: Action>(
+    cx: &mut App,
+    allow_quick_open: bool,
+    f: fn(&mut SlopApp, &mut Window, &mut Context<SlopApp>),
+) {
     cx.on_action(move |_: &A, cx: &mut App| {
         cx.defer(move |cx| {
             let Some(shell) = cx.try_global::<Shell>().and_then(|s| s.0.upgrade()) else { return };
@@ -74,7 +96,12 @@ fn route<A: Action>(cx: &mut App, f: fn(&mut SlopApp, &mut Window, &mut Context<
                     if window.has_active_dialog(cx) {
                         return;
                     }
-                    shell.update(cx, |this, cx| f(this, window, cx));
+                    shell.update(cx, |this, cx| {
+                        if !allow_quick_open && this.quick_open.is_some() {
+                            return;
+                        }
+                        f(this, window, cx);
+                    });
                 })
                 .ok();
         });
@@ -336,6 +363,7 @@ impl SlopApp {
 
     /// Pushes the active item to the sidebar highlight and the window title.
     fn sync_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::var_input::dismiss_var_tip(cx);
         let item = self.active.and_then(|ix| self.tabs.get(ix)).map(|t| t.item);
         self.sidebar.update(cx, |s, cx| s.set_active(item, cx));
         let tree = self.sidebar.read(cx).tree();
@@ -508,6 +536,7 @@ impl SlopApp {
     // ---------------------------------------------------------------- quick open
 
     fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::var_input::dismiss_var_tip(cx);
         if self.quick_open.is_some() {
             self.dismiss_quick_open(window, cx);
             return;
@@ -847,6 +876,7 @@ impl Render for SlopApp {
             .text_size(px(14.))
             .on_drag_move(cx.listener(Self::resize_sidebar))
             .on_drop(cx.listener(|this, _: &SidebarResize, _, cx| this.save_sidebar_width(cx)))
+            .on_scroll(|_, _, cx| crate::var_input::dismiss_var_tip(cx))
             .child(self.render_title_bar(cx))
             .child(
                 h_flex()

@@ -52,7 +52,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-o", ImportOpenApi, None),
         KeyBinding::new("cmd-w", CloseTab, None),
         KeyBinding::new("f2", RenameItem, None),
-        KeyBinding::new("cmd-d", DuplicateItem, None),
+        KeyBinding::new("cmd-d", DuplicateItem, Some("Sidebar")),
         KeyBinding::new("cmd-backspace", DeleteItem, Some("Sidebar")),
         KeyBinding::new("up", SelectPrev, Some("Sidebar")),
         KeyBinding::new("down", SelectNext, Some("Sidebar")),

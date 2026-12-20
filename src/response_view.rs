@@ -230,9 +230,10 @@ impl ResponseView {
         div().id("resp-headers").size_full().overflow_y_scroll().child(
             v_flex().w_full().pb_4().children(resp.headers.iter().enumerate().map(|(ix, (k, v))| {
                 let line = format!("{k}: {v}");
+                let group = SharedString::from(format!("resp-header-{ix}"));
                 h_flex()
                     .id(("resp-header", ix))
-                    .group("resp-header")
+                    .group(group.clone())
                     .w_full()
                     .min_h(px(26.))
                     .px_4()
@@ -247,7 +248,7 @@ impl ResponseView {
                     .child(div().w(px(200.)).flex_none().text_color(theme.muted_foreground).child(k.clone()))
                     .child(div().flex_1().min_w_0().text_color(theme.foreground).child(v.clone()))
                     .child(
-                        div().flex_none().opacity(0.).group_hover("resp-header", |s| s.opacity(1.)).child(
+                        div().flex_none().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(
                             Button::new(("copy-header", ix))
                                 .ghost()
                                 .small()

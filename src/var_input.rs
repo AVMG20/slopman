@@ -272,6 +272,17 @@ pub struct VarTip {
     edit: Option<Edit>,
 }
 
+/// Dismisses any open variable hover card or inline edit popover (e.g. on tab switch, close,
+/// scroll, or Quick Open).
+pub fn dismiss_var_tip(cx: &mut App) {
+    let Some(tip) = cx.try_global::<VarTipGlobal>().map(|g| g.0.clone()) else { return };
+    tip.update(cx, |t, cx| {
+        if t.tip.take().is_some() || t.edit.take().is_some() {
+            cx.notify();
+        }
+    });
+}
+
 impl VarTip {
     fn open_editor(
         &mut self,
