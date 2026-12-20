@@ -65,6 +65,17 @@ const BODY_KINDS: [BodyKind; 6] = [
 ];
 const BODY_KIND_LABELS: [&str; 6] = ["None", "JSON", "Text", "Form", "Multipart", "File"];
 
+struct InFlight {
+    _task: Task<()>,
+    cancel: http::CancelToken,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 pub struct RequestView {
     request_id: Id,
     focus_handle: FocusHandle,
@@ -96,7 +107,7 @@ pub struct RequestView {
     undefined_vars: Vec<String>,
     dirty: bool,
     save_task: Option<Task<()>>,
-    send_task: Option<Task<()>>,
+    in_flight: Option<InFlight>,
     _subs: Vec<Subscription>,
 }
 
@@ -213,7 +224,7 @@ impl RequestView {
             undefined_vars: Vec::new(),
             dirty: false,
             save_task: None,
-            send_task: None,
+            in_flight: None,
             _subs: subs,
         };
         this.tab = this.initial_tab(cx);
@@ -241,9 +252,9 @@ impl RequestView {
     }
 
     /// Sends the request (same as clicking Send / cmd-enter). Sending again while a request is in
-    /// flight drops the previous one.
+    /// flight aborts the previous one.
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.send_task = None;
+        self.in_flight = None;
         cx.emit(RequestViewEvent::Edited);
         self.save_now(cx);
         let db = state::db(cx);
@@ -266,12 +277,14 @@ impl RequestView {
             ..Default::default()
         };
         let request_id = self.request_id;
-        self.send_task = Some(cx.spawn_in(window, async move |this, cx| {
+        let cancel = http::CancelToken::new();
+        let cancel_bg = cancel.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { http::execute(&prepared, &options) })
+                .background_spawn(async move { http::execute_cancellable(&prepared, &options, &cancel_bg) })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.send_task = None;
+                this.in_flight = None;
                 match result {
                     Ok(resp) => {
                         if let Err(e) = state::db(cx).save_response(request_id, &resp) {
@@ -284,13 +297,14 @@ impl RequestView {
                 cx.notify();
             })
             .ok();
-        }));
+        });
+        self.in_flight = Some(InFlight { _task: task, cancel });
         cx.notify();
     }
 
-    /// Cancel the in-flight request (the result is ignored).
+    /// Cancel the in-flight request and abort its underlying socket.
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if self.send_task.take().is_some() {
+        if self.in_flight.take().is_some() {
             self.response.update(cx, |r, cx| r.cancel_loading(cx));
             cx.notify();
         }
@@ -623,7 +637,7 @@ impl RequestView {
         let theme = cx.theme();
         let font = mono(cx);
         let url_focused = self.url_input.read(cx).focus_handle(cx).is_focused(window);
-        let in_flight = self.send_task.is_some();
+        let in_flight = self.in_flight.is_some();
         let method = self.method;
         let weak = cx.entity().downgrade();
 

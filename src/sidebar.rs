@@ -418,12 +418,23 @@ impl Sidebar {
     fn delete(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         match item {
             Item::Request(id) => {
-                if let Err(err) = state::db(cx).delete_request(id) {
-                    notify_error(window, cx, format!("Could not delete: {err:#}"));
-                    return;
-                }
-                self.reload(cx);
-                cx.emit(SidebarEvent::Removed(vec![item]));
+                let Some(req) = self.tree.request(id) else { return };
+                let description = format!("Delete request “{}”?", req.name);
+                let weak = cx.entity().downgrade();
+                window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+                    let weak = weak.clone();
+                    alert
+                        .confirm()
+                        .width(px(380.))
+                        .title("Delete request")
+                        .description(description.clone())
+                        .ok_text("Delete")
+                        .ok_variant(gpui_component::button::ButtonVariant::Danger)
+                        .on_ok(move |_, window, cx| {
+                            weak.update(cx, |this, cx| this.delete_request_now(id, window, cx)).ok();
+                            true
+                        })
+                });
             }
             Item::Folder(id) => {
                 let Some(folder) = self.tree.folder(id) else { return };
@@ -450,6 +461,15 @@ impl Sidebar {
                 });
             }
         }
+    }
+
+    fn delete_request_now(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = state::db(cx).delete_request(id) {
+            notify_error(window, cx, format!("Could not delete: {err:#}"));
+            return;
+        }
+        self.reload(cx);
+        cx.emit(SidebarEvent::Removed(vec![Item::Request(id)]));
     }
 
     fn delete_folder_now(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
