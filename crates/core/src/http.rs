@@ -5,7 +5,59 @@ use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Handle for aborting an in-flight [`execute_cancellable`] call from another thread.
+///
+/// Calling [`CancelToken::cancel`] shuts down the underlying `ureq::Agent`'s active sockets so a
+/// blocked read, write, or TLS handshake returns immediately instead of waiting for the timeout.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    inner: Arc<Mutex<CancelState>>,
+}
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    agent: Option<ureq::Agent>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Aborts the associated request (if running) or prevents it from starting.
+    pub fn cancel(&self) {
+        let agent = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.cancelled = true;
+            state.agent.take()
+        };
+        if let Some(agent) = agent {
+            agent.shutdown();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled
+    }
+
+    fn attach(&self, agent: ureq::Agent) -> bool {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cancelled {
+            drop(state);
+            agent.shutdown();
+            return false;
+        }
+        state.agent = Some(agent);
+        true
+    }
+}
 
 pub const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
 
@@ -451,7 +503,20 @@ fn error_message(e: &ureq::Error, url: &str, options: &HttpOptions) -> String {
 /// `"Could not resolve host example.invalid"`, `"Connection refused"`, `"Timed out after 60s"`,
 /// `"Invalid URL: ..."`, `"TLS error: ..."`.
 pub fn execute(prepared: &PreparedRequest, options: &HttpOptions) -> Result<Response> {
+    execute_cancellable(prepared, options, &CancelToken::new())
+}
+
+/// Like [`execute`], but aborts the underlying socket immediately when `cancel.cancel()` is called.
+pub fn execute_cancellable(
+    prepared: &PreparedRequest,
+    options: &HttpOptions,
+    cancel: &CancelToken,
+) -> Result<Response> {
     use ureq::http;
+
+    if cancel.is_cancelled() {
+        bail!("Request cancelled");
+    }
 
     let parsed = url::Url::parse(&prepared.url).map_err(|e| anyhow!("Invalid URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -491,23 +556,34 @@ pub fn execute(prepared: &PreparedRequest, options: &HttpOptions) -> Result<Resp
     }
 
     let body = prepared.body.as_ref().map(PreparedBody::load).transpose()?;
+    if !cancel.attach(agent.clone()) {
+        bail!("Request cancelled");
+    }
     let started = Instant::now();
     let result = match &body {
         Some(body) => builder
             .body(body.as_slice())
             .map_err(|e| anyhow!("Invalid request: {e}"))
             .and_then(|r| {
-                agent
-                    .run(r)
-                    .map_err(|e| anyhow!(error_message(&e, url, options)))
+                agent.run(r).map_err(|e| {
+                    if cancel.is_cancelled() {
+                        anyhow!("Request cancelled")
+                    } else {
+                        anyhow!(error_message(&e, url, options))
+                    }
+                })
             }),
         None => builder
             .body(())
             .map_err(|e| anyhow!("Invalid request: {e}"))
             .and_then(|r| {
-                agent
-                    .run(r)
-                    .map_err(|e| anyhow!(error_message(&e, url, options)))
+                agent.run(r).map_err(|e| {
+                    if cancel.is_cancelled() {
+                        anyhow!("Request cancelled")
+                    } else {
+                        anyhow!(error_message(&e, url, options))
+                    }
+                })
             }),
     };
     let mut response = result?;
@@ -532,7 +608,16 @@ pub fn execute(prepared: &PreparedRequest, options: &HttpOptions) -> Result<Resp
     (&mut reader)
         .take(MAX_BODY_BYTES as u64)
         .read_to_end(&mut buf)
-        .map_err(|e| anyhow!(io_message(&e, url, options)))?;
+        .map_err(|e| {
+            if cancel.is_cancelled() {
+                anyhow!("Request cancelled")
+            } else {
+                anyhow!(io_message(&e, url, options))
+            }
+        })?;
+    if cancel.is_cancelled() {
+        bail!("Request cancelled");
+    }
     let mut size = buf.len() as u64;
     let mut truncated = false;
     if buf.len() == MAX_BODY_BYTES {
@@ -1633,6 +1718,58 @@ mod tests {
         let err = execute(&p, &opts).unwrap_err();
         assert_eq!(err.to_string(), "Timed out after 0.3s");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn execute_cancelled_in_flight() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(s);
+        });
+
+        let cancel = CancelToken::new();
+        let cancel_bg = cancel.clone();
+        let p = PreparedRequest {
+            url: format!("http://{addr}/slow"),
+            ..Default::default()
+        };
+        let opts = HttpOptions {
+            timeout: Duration::from_secs(30),
+            ..Default::default()
+        };
+
+        let started = Instant::now();
+        let client = std::thread::spawn(move || execute_cancellable(&p, &opts, &cancel_bg));
+        accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancel.cancel();
+
+        let err = client.join().unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "Request cancelled");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation should abort immediately, took {:?}",
+            started.elapsed()
+        );
+        let _ = done_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn execute_cancelled_before_start() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let p = PreparedRequest {
+            url: "http://127.0.0.1:1/".into(),
+            ..Default::default()
+        };
+        let err = execute_cancellable(&p, &HttpOptions::default(), &cancel).unwrap_err();
+        assert_eq!(err.to_string(), "Request cancelled");
     }
 
     fn temp_file(name: &str, contents: &[u8]) -> PathBuf {
