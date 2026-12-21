@@ -390,10 +390,20 @@ pub fn prepare(request: &Request, ctx: &ResolvedContext) -> Result<PreparedReque
                 .iter()
                 .filter(|f| f.enabled && !f.key.is_empty())
                 .map(|f| {
-                    let value = sub(&f.value);
-                    let value = match value.strip_prefix('@') {
-                        Some(path) if !path.trim().is_empty() => PartValue::File(expand_path(path)),
-                        _ => PartValue::Text(value),
+                    // Check the `@` file sigil *before* variable substitution so a variable
+                    // expanding to `@...` (e.g. `@handle` or `@/etc/passwd`) is never treated as a
+                    // local file read. `\@` escapes a literal leading `@`.
+                    let value = if let Some(raw_path) = f.value.strip_prefix('@') {
+                        let path = sub(raw_path);
+                        if !path.trim().is_empty() {
+                            PartValue::File(expand_path(&path))
+                        } else {
+                            PartValue::Text(sub(&f.value))
+                        }
+                    } else if let Some(escaped) = f.value.strip_prefix("\\@") {
+                        PartValue::Text(format!("@{}", sub(escaped)))
+                    } else {
+                        PartValue::Text(sub(&f.value))
                     };
                     MultipartPart { name: sub(&f.key), value }
                 })
@@ -1012,6 +1022,11 @@ pub fn parse_curl(command: &str) -> Result<Request> {
             "--form-string" => {
                 let v = value(&mut it)?;
                 if let Some((k, val)) = v.split_once('=') {
+                    let val = if val.starts_with('@') || val.starts_with("\\@") {
+                        format!("\\{val}")
+                    } else {
+                        val.to_string()
+                    };
                     multipart.push(KeyValue::new(k, val));
                 }
             }
@@ -1859,7 +1874,7 @@ mod tests {
             vec![
                 KeyValue::new("name", "Bob"),
                 KeyValue::new("avatar", "@/tmp/a.png"),
-                KeyValue::new("raw", "@literal"),
+                KeyValue::new("raw", "\\@literal"),
             ]
         );
         let r = parse_curl("curl -H 'Content-Type: multipart/form-data; boundary=x' -F a=1 https://h/").unwrap();
@@ -1925,5 +1940,62 @@ mod tests {
         let bad = Request { form: vec![KeyValue::new("doc", "@/nonexistent/f")], ..req };
         let p = prepare(&bad, &ctx(&[])).unwrap();
         assert!(execute(&p, &HttpOptions::default()).unwrap_err().to_string().contains("/nonexistent/f"));
+    }
+
+    #[test]
+    fn multipart_at_prefix_evaluated_before_vars_and_escape() {
+        let req = Request {
+            method: Method::Post,
+            url: "https://h/up".into(),
+            body_kind: BodyKind::Multipart,
+            form: vec![
+                // Variable expanding to `@...` must stay plain text, never read a local file.
+                KeyValue::new("handle", "{{user}}"),
+                // Explicit `@` before a variable still resolves as a file path.
+                KeyValue::new("upload", "@{{file_path}}"),
+                // Escaped `\@` sends a literal leading `@`.
+                KeyValue::new("literal", "\\@not-a-file"),
+            ],
+            ..Default::default()
+        };
+        let p = prepare(
+            &req,
+            &ctx(&[("user", "@/etc/passwd"), ("file_path", "/tmp/pic.png")]),
+        )
+        .unwrap();
+        let Some(PreparedBody::Multipart { parts, .. }) = p.body else {
+            panic!("expected multipart body");
+        };
+        assert_eq!(
+            parts,
+            vec![
+                MultipartPart {
+                    name: "handle".into(),
+                    value: PartValue::Text("@/etc/passwd".into()),
+                },
+                MultipartPart {
+                    name: "upload".into(),
+                    value: PartValue::File(PathBuf::from("/tmp/pic.png")),
+                },
+                MultipartPart {
+                    name: "literal".into(),
+                    value: PartValue::Text("@not-a-file".into()),
+                },
+            ]
+        );
+
+        // `--form-string` with a leading `@` must also prepare as literal text.
+        let imported = parse_curl("curl --form-string 'raw=@literal' https://h/up").unwrap();
+        let prepared = prepare(&imported, &ctx(&[])).unwrap();
+        let Some(PreparedBody::Multipart { parts, .. }) = prepared.body else {
+            panic!("expected multipart body");
+        };
+        assert_eq!(
+            parts,
+            vec![MultipartPart {
+                name: "raw".into(),
+                value: PartValue::Text("@literal".into()),
+            }]
+        );
     }
 }
