@@ -6,6 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum nesting depth when variable values reference other variables.
 const MAX_DEPTH: usize = 5;
+/// Maximum bytes of expansion overhead added beyond the input length (prevents OOM on
+/// exponential self-referential variables like `a = "{{a}}{{a}}..."`).
+const MAX_EXPANSION_BYTES: usize = 1024 * 1024;
 
 /// Replace all `{{name}}` occurrences using `vars` (later entries win on duplicate names).
 /// Variable values may themselves reference other variables (resolve up to 5 levels deep).
@@ -48,10 +51,11 @@ fn substitute_impl(input: &str, vars: &[(String, String)], dynamic: bool) -> Str
         return input.to_string();
     }
     let map = var_map(vars);
+    let max_len = input.len().saturating_add(MAX_EXPANSION_BYTES);
     let mut current = input.to_string();
     for _ in 0..=MAX_DEPTH {
         let mut changed = false;
-        let next = scan(&current, |name| {
+        let (next, capped) = scan_capped(&current, max_len, |name| {
             let value = match map.get(name) {
                 Some(v) => Some((*v).to_string()),
                 None if dynamic => dynamic_value(name),
@@ -63,7 +67,7 @@ fn substitute_impl(input: &str, vars: &[(String, String)], dynamic: bool) -> Str
             value
         });
         current = next;
-        if !changed || !current.contains("{{") {
+        if capped || !changed || !current.contains("{{") {
             break;
         }
     }
@@ -72,15 +76,23 @@ fn substitute_impl(input: &str, vars: &[(String, String)], dynamic: bool) -> Str
 
 /// Walks `input`, calling `f` for every `{{name}}` with the trimmed name. If `f` returns a value
 /// the placeholder is replaced, otherwise it is kept verbatim.
-fn scan(input: &str, mut f: impl FnMut(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(input.len());
+fn scan(input: &str, f: impl FnMut(&str) -> Option<String>) -> String {
+    scan_capped(input, usize::MAX, f).0
+}
+
+fn scan_capped(
+    input: &str,
+    max_len: usize,
+    mut f: impl FnMut(&str) -> Option<String>,
+) -> (String, bool) {
+    let mut out = String::with_capacity(input.len().min(max_len));
     let mut rest = input;
     while let Some(start) = rest.find("{{") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         let Some(end) = after.find("}}") else {
             out.push_str(&rest[start..]);
-            return out;
+            return (out, false);
         };
         let inner = &after[..end];
         // `{{ a {{b}}`: restart at the innermost opening braces.
@@ -92,13 +104,25 @@ fn scan(input: &str, mut f: impl FnMut(&str) -> Option<String>) -> String {
         let name = inner.trim();
         let valid = !name.is_empty() && !name.contains(['{', '}', '\n', '\r']);
         match valid.then(|| f(name)).flatten() {
-            Some(value) => out.push_str(&value),
+            Some(value) => {
+                let tail_len = after.len() - (end + 2);
+                if out
+                    .len()
+                    .saturating_add(value.len())
+                    .saturating_add(tail_len)
+                    > max_len
+                {
+                    out.push_str(&rest[start..]);
+                    return (out, true);
+                }
+                out.push_str(&value);
+            }
             None => out.push_str(&rest[start..start + 2 + end + 2]),
         }
         rest = &after[end + 2..];
     }
     out.push_str(rest);
-    out
+    (out, false)
 }
 
 fn dynamic_value(name: &str) -> Option<String> {
@@ -223,6 +247,14 @@ mod tests {
         let vars = v(&[("a", "x{{a}}")]);
         let out = substitute("{{a}}", &vars);
         assert!(out.starts_with("xxxxx"));
+    }
+
+    #[test]
+    fn exponential_expansion_is_capped() {
+        let bomb = "{{a}}".repeat(20);
+        let vars = v(&[("a", &bomb)]);
+        let out = substitute("{{a}}", &vars);
+        assert!(out.len() <= "{{a}}".len() + MAX_EXPANSION_BYTES);
     }
 
     #[test]

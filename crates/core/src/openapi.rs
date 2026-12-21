@@ -46,10 +46,15 @@ pub fn parse(text: &str) -> Result<ImportedSpec> {
     let doc: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(_) => {
-            // Large specs (e.g. GitHub's, ~11 MB) exceed the default safety budget; the file is
-            // chosen by the user, so parse without limits.
+            // Large legitimate specs (e.g. GitHub's, ~11 MB) exceed the default node/event caps,
+            // so raise those ceilings while keeping alias-expansion / billion-laughs protections.
+            let mut budget = serde_saphyr::Budget::default();
+            budget.max_events = 5_000_000;
+            budget.max_nodes = 2_000_000;
+            budget.max_total_scalar_bytes = 128 * 1024 * 1024;
+            budget.max_depth = 128;
             let mut options = serde_saphyr::Options::default();
-            options.budget = None;
+            options.budget = Some(budget);
             serde_saphyr::from_str_with_options(text, options).map_err(|e| anyhow!("Not valid JSON or YAML: {e}"))?
         }
     };
@@ -534,6 +539,19 @@ paths:
     fn rejects_non_openapi() {
         assert!(parse("hello: world").is_err());
         assert!(parse("not yaml: [").is_err());
+    }
+
+    #[test]
+    fn rejects_yaml_billion_laughs() {
+        let yaml = "\
+a: &a [\"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\"]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
+f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
+";
+        assert!(parse(yaml).is_err());
     }
 }
 
