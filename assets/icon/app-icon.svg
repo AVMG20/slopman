@@ -9,11 +9,15 @@
       <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.03"/>
       <stop offset="1" stop-color="#ffffff" stop-opacity="0.06"/>
     </linearGradient>
-    <linearGradient id="brace" x1="0" y1="0" x2="0" y2="1">
+    <radialGradient id="sheen" cx="0.5" cy="0" r="0.9">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.07"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="silver" gradientUnits="userSpaceOnUse" x1="512" y1="506" x2="512" y2="722">
       <stop offset="0" stop-color="#eceef2"/>
       <stop offset="1" stop-color="#a9adb6"/>
     </linearGradient>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+    <linearGradient id="accent" gradientUnits="userSpaceOnUse" x1="276" y1="302" x2="732" y2="518">
       <stop offset="0" stop-color="#7fb0ff"/>
       <stop offset="1" stop-color="#3f7ff0"/>
     </linearGradient>
@@ -23,10 +27,6 @@
     <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
       <feGaussianBlur stdDeviation="22"/>
     </filter>
-    <radialGradient id="sheen" cx="0.5" cy="0" r="0.9">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.07"/>
-      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
-    </radialGradient>
   </defs>
   <!-- drop shadow -->
   <rect x="100" y="112" width="824" height="824" rx="185" fill="#000" opacity="0.45" filter="url(#shadow)"/>
@@ -34,12 +34,18 @@
   <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
   <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#sheen)"/>
   <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="url(#rim)" stroke-width="3"/>
-  <!-- braces -->
-  <g fill="none" stroke="url(#brace)" stroke-width="44" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M 404 316 C 350 316 336 340 336 386 L 336 462 C 336 494 320 512 286 512 C 320 512 336 530 336 562 L 336 638 C 336 684 350 708 404 708"/>
-    <path d="M 620 316 C 674 316 688 340 688 386 L 688 462 C 688 494 704 512 738 512 C 704 512 688 530 688 562 L 688 638 C 688 684 674 708 620 708"/>
+  <!-- outgoing request arrow (blue with glow) -->
+  <g fill="none" stroke="#4f8ff7" stroke-width="56" stroke-linecap="round" stroke-linejoin="round" opacity="0.55" filter="url(#glow)">
+    <path d="M 276 410 L 728 410"/>
+    <path d="M 618 302 L 732 410 L 618 518"/>
   </g>
-  <!-- send chevron with glow -->
-  <path d="M 480 432 L 562 512 L 480 592" fill="none" stroke="#4f8ff7" stroke-width="54" stroke-linecap="round" stroke-linejoin="round" opacity="0.55" filter="url(#glow)"/>
-  <path d="M 480 432 L 562 512 L 480 592" fill="none" stroke="url(#accent)" stroke-width="54" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="none" stroke="url(#accent)" stroke-width="56" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 276 410 L 728 410"/>
+    <path d="M 618 302 L 732 410 L 618 518"/>
+  </g>
+  <!-- incoming response arrow (silver) -->
+  <g fill="none" stroke="url(#silver)" stroke-width="56" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 748 614 L 296 614"/>
+    <path d="M 406 506 L 292 614 L 406 722"/>
+  </g>
 </svg>
