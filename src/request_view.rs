@@ -35,8 +35,8 @@ const SCAN_BODY_LIMIT: usize = 256 * 1024;
 /// Registers the request view key bindings. Call once at startup.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-enter", SendRequest, Some(CONTEXT)),
-        KeyBinding::new("ctrl-enter", SendRequest, Some(CONTEXT)),
+        KeyBinding::new("cmd-enter", SendRequest, None),
+        KeyBinding::new("ctrl-enter", SendRequest, None),
     ]);
 }
 
@@ -931,7 +931,6 @@ impl Render for RequestView {
         let root = v_flex()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &SendRequest, window, cx| this.send(window, cx)))
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground);

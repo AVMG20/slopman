@@ -285,9 +285,10 @@ impl Render for KvEditor {
             let text_color = if row.enabled { fg } else { muted };
             let key_focused = row.key.read(cx).focus_handle(cx).is_focused(window);
             let value_focused = row.value.read(cx).focus_handle(cx).is_focused(window);
+            let group = SharedString::from(format!("kv-row-{id}"));
             h_flex()
                 .id(("row", id))
-                .group("kv-row")
+                .group(group.clone())
                 .h(ROW_H)
                 .w_full()
                 .border_b_1()
@@ -350,7 +351,7 @@ impl Render for KvEditor {
                         .justify_center()
                         .when(!is_trailing, |this| {
                             this.child(
-                                div().opacity(0.).group_hover("kv-row", |s| s.opacity(1.)).child(
+                                div().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(
                                     Button::new(("remove", id))
                                         .ghost()
                                         .small()
